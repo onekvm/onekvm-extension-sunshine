@@ -34,11 +34,12 @@
       "zh-TW": {"name": "Sunshine 服務", "description": "Moonlight 用戶端可連線的 GameStream 主機。"}
     }
   }],
-  "icon": {"source": "lucide", "name": "gamepad-2"},
+  "icon": {"source": "custom", "path": "web/sunshine.png"},
   "page": {
     "title": "Sunshine",
     "renderer": "layout",
-    "entrypoint": "web/page.json"
+    "entrypoint": "web/page.json",
+    "icon": {"source": "custom", "path": "web/sunshine.png"}
   },
   "lifecycle": {
     "enable": ["bin/onekvm-protocol-sunshine", "--lifecycle", "enable"],

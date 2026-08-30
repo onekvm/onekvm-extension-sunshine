@@ -51,4 +51,5 @@ cargo test
 ## License
 
 This project is licensed under the GNU General Public License v3.0. See
-[`LICENSE`](LICENSE).
+[`LICENSE`](LICENSE). The catalog icon is the official Sunshine mark from
+[LizardByte/Sunshine](https://github.com/LizardByte/Sunshine).

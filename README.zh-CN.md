@@ -47,4 +47,5 @@ cargo test
 
 ## 许可证
 
-本项目采用 GNU General Public License v3.0。见 [`LICENSE`](LICENSE)。
+本项目采用 GNU General Public License v3.0。见 [`LICENSE`](LICENSE)。目录图标是
+[LizardByte/Sunshine](https://github.com/LizardByte/Sunshine) 的官方 Sunshine 标识。
