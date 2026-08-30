@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "columns": 1,
+  "sections": [
+    {
+      "title": "Endpoint",
+      "i18n": {"default": "Endpoint", "zh": "端点", "zh-TW": "端點"},
+      "columns": 1,
+      "settings": ["service_enabled", "listen_address", "http_port", "https_port", "rtsp_port"]
+    },
+    {
+      "title": "Pairing",
+      "i18n": {"default": "Pairing", "zh": "配对", "zh-TW": "配對"},
+      "columns": 1,
+      "settings": ["unique_id", "pairing_pin", "paired_clients"]
+    },
+    {
+      "title": "Video",
+      "i18n": {"default": "Video", "zh": "视频", "zh-TW": "視訊"},
+      "columns": 1,
+      "settings": ["codec", "fps", "quality_factor", "bitrate_kbps", "initial_qp", "min_qp", "max_qp", "gop"]
+    }
+  ]
+}

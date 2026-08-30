@@ -1,0 +1,77 @@
+{
+  "manifest_version": 1,
+  "id": "sunshine",
+  "i18n": {
+    "default": {
+      "name": "Sunshine",
+      "description": "Sunshine GameStream host. Connect with a Moonlight client for H.264 or H.265 passthrough plus keyboard, pointer, and gamepad input."
+    },
+    "zh": {
+      "name": "Sunshine",
+      "description": "Sunshine GameStream 主机。用 Moonlight 客户端连接，支持 H.264/H.265 直通以及键盘、指针和手柄输入。"
+    },
+    "zh-TW": {
+      "name": "Sunshine",
+      "description": "Sunshine GameStream 主機。用 Moonlight 用戶端連線，支援 H.264/H.265 直通以及鍵盤、指標和手把輸入。"
+    }
+  },
+  "version": "@VERSION@",
+  "api_version": 2,
+  "architecture": "@ARCH@",
+  "kind": "protocol",
+  "author": "OneKVM",
+  "homepage": "https://github.com/onekvm/onekvm-extension-sunshine",
+  "entrypoint": "bin/onekvm-protocol-sunshine",
+  "permissions": ["network"],
+  "capabilities": ["video.encoded", "hid"],
+  "video": {"settings": "all", "mode_select": ["h264", "h265"]},
+  "services": [{
+    "id": "server",
+    "i18n": {
+      "default": {"name": "Sunshine server", "description": "GameStream host that Moonlight clients can connect to."},
+      "zh": {"name": "Sunshine 服务", "description": "Moonlight 客户端可连接的 GameStream 主机。"},
+      "zh-TW": {"name": "Sunshine 服務", "description": "Moonlight 用戶端可連線的 GameStream 主機。"}
+    }
+  }],
+  "icon": {"source": "lucide", "name": "gamepad-2"},
+  "page": {
+    "title": "Sunshine",
+    "renderer": "layout",
+    "entrypoint": "web/page.json"
+  },
+  "lifecycle": {
+    "enable": ["bin/onekvm-protocol-sunshine", "--lifecycle", "enable"],
+    "disable": ["bin/onekvm-protocol-sunshine", "--lifecycle", "disable"]
+  },
+  "settings_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["service_enabled", "listen_address", "http_port", "https_port", "rtsp_port", "unique_id", "pairing_pin", "paired_clients", "codec", "fps", "quality_factor", "bitrate_kbps", "initial_qp", "min_qp", "max_qp", "gop"],
+    "properties": {
+      "service_enabled": {"type": "boolean", "title": "Sunshine server", "i18n": {"default": "Sunshine server", "zh": "Sunshine 服务", "zh-TW": "Sunshine 服務"}, "default": false},
+      "listen_address": {"type": "string", "title": "Bind interface", "i18n": {"default": "Bind interface", "zh": "绑定接口", "zh-TW": "綁定介面"}, "format": "network-address", "default": "0.0.0.0", "maxLength": 64},
+      "http_port": {"type": "integer", "title": "HTTP port", "i18n": {"default": "HTTP port", "zh": "HTTP 端口", "zh-TW": "HTTP 連接埠"}, "default": 47989, "minimum": 1, "maximum": 65535},
+      "https_port": {"type": "integer", "title": "HTTPS port", "i18n": {"default": "HTTPS port", "zh": "HTTPS 端口", "zh-TW": "HTTPS 連接埠"}, "default": 47984, "minimum": 1, "maximum": 65535},
+      "rtsp_port": {"type": "integer", "title": "RTSP port", "i18n": {"default": "RTSP port", "zh": "RTSP 端口", "zh-TW": "RTSP 連接埠"}, "default": 48010, "minimum": 1, "maximum": 65535},
+      "unique_id": {"type": "string", "title": "Host unique ID", "i18n": {"default": "Host unique ID", "zh": "主机唯一 ID", "zh-TW": "主機唯一 ID"}, "default": "Generated on first service start", "maxLength": 64, "readOnly": true},
+      "pairing_pin": {"type": "string", "title": "Pairing PIN", "i18n": {"default": "Pairing PIN", "zh": "配对 PIN", "zh-TW": "配對 PIN"}, "default": "Waiting for a Moonlight client", "maxLength": 64, "readOnly": true},
+      "paired_clients": {"type": "integer", "title": "Paired clients", "i18n": {"default": "Paired clients", "zh": "已配对客户端", "zh-TW": "已配對用戶端"}, "default": 0, "minimum": 0, "maximum": 32, "readOnly": true},
+      "codec": {"type": "string", "title": "Video mode", "i18n": {"default": "Video mode", "zh": "视频模式", "zh-TW": "視訊模式"}, "enum": ["h264", "h265"], "default": "h264"},
+      "fps": {"type": "integer", "title": "Frame rate", "i18n": {"default": "Frame rate", "zh": "帧率", "zh-TW": "影格率"}, "default": 60, "minimum": 1, "maximum": 60},
+      "quality_factor": {"type": "number", "title": "Quality budget", "i18n": {"default": "Quality budget", "zh": "画质预算", "zh-TW": "畫質預算"}, "default": 1.0, "minimum": 0.1, "maximum": 1.0},
+      "bitrate_kbps": {"type": "integer", "title": "Maximum bitrate (kbps)", "i18n": {"default": "Maximum bitrate (kbps)", "zh": "最大码率 (kbps)", "zh-TW": "最大位元率 (kbps)"}, "default": 0, "minimum": 0, "maximum": 10000},
+      "initial_qp": {"type": "integer", "title": "Initial QP", "i18n": {"default": "Initial QP", "zh": "初始 QP", "zh-TW": "初始 QP"}, "default": 0, "minimum": 0, "maximum": 51},
+      "min_qp": {"type": "integer", "title": "Minimum QP", "i18n": {"default": "Minimum QP", "zh": "最小 QP", "zh-TW": "最小 QP"}, "default": 0, "minimum": 0, "maximum": 51},
+      "max_qp": {"type": "integer", "title": "Maximum QP", "i18n": {"default": "Maximum QP", "zh": "最大 QP", "zh-TW": "最大 QP"}, "default": 0, "minimum": 0, "maximum": 51},
+      "gop": {"type": "integer", "title": "Keyframe interval", "i18n": {"default": "Keyframe interval", "zh": "关键帧间隔", "zh-TW": "關鍵影格間隔"}, "default": 0, "minimum": 0, "maximum": 600}
+    }
+  },
+  "secret_fields": [],
+  "memory_budget": "12M",
+  "resource_limits": {"memory_max": "48M", "cpu_quota": "40%", "tasks_max": 24, "limit_nofile": 96},
+  "healthcheck": {
+    "type": "exec",
+    "command": ["bin/onekvm-protocol-sunshine", "--health"],
+    "timeout_seconds": 5
+  }
+}
