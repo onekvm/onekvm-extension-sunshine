@@ -50,6 +50,10 @@ fn pairing_pin() -> String {
     "Waiting for a Moonlight client".to_owned()
 }
 
+fn client_pin() -> String {
+    String::new()
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -67,6 +71,8 @@ pub struct Config {
     pub unique_id: String,
     #[serde(default = "pairing_pin")]
     pub pairing_pin: String,
+    #[serde(default = "client_pin")]
+    pub client_pin: String,
     #[serde(default)]
     pub paired_clients: u32,
     #[serde(default = "frame_rate")]
@@ -96,6 +102,7 @@ impl Default for Config {
             rtsp_port: rtsp_port(),
             unique_id: unique_id(),
             pairing_pin: pairing_pin(),
+            client_pin: client_pin(),
             paired_clients: 0,
             fps: frame_rate(),
             codec: codec(),

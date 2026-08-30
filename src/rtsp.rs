@@ -70,6 +70,10 @@ async fn session(
                 write_rtsp(&mut stream, &cseq, "200 OK", "Session: 00000000\r\n", "").await?;
             }
             "PLAY" => {
+                if !state.identity.is_paired("", None)? {
+                    write_rtsp(&mut stream, &cseq, "401 Unauthorized", "", "").await?;
+                    continue;
+                }
                 write_rtsp(&mut stream, &cseq, "200 OK", "Session: 00000000\r\n", "").await?;
                 let session = match launched.take() {
                     Some(session) => session,
@@ -101,8 +105,6 @@ async fn stream_once(
     video_client: SocketAddr,
     control_client: SocketAddr,
 ) -> io::Result<()> {
-    let _ = session.rikey;
-    let _ = session.rikeyid;
     let profile = state.config.video_profile();
     let client = ClientMetadata {
         ip: &session.client.ip().to_string(),
@@ -120,7 +122,7 @@ async fn stream_once(
     let mut video = VideoSink::connect(&state.config.listen_address, video_client).await?;
     let control = UdpSocket::bind((state.config.listen_address.as_str(), 0)).await?;
     let hid = HidClient::new(state.config.admin_socket.clone(), state.onekvm.clone());
-    let mut input = InputState::new(hid);
+    let mut input = InputState::new(hid).with_session_key(session.rikey, session.rikeyid);
     let mut buffer = [0_u8; 2048];
     loop {
         tokio::select! {

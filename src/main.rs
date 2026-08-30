@@ -1,4 +1,5 @@
 mod config;
+mod crypto;
 mod identity;
 mod input;
 mod nvhttp;
@@ -81,7 +82,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             fps: config.fps,
         },
     };
-    let state = nvhttp::NvHttp::new(config, host, onekvm_identity, video);
+    let state = nvhttp::NvHttp::new(config, config_path, host, onekvm_identity, video);
     let http_state = Arc::clone(&state);
     let rtsp_state = Arc::clone(&state);
     tokio::select! {

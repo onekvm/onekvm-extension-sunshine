@@ -1,3 +1,4 @@
+use crate::crypto::{self, session_iv};
 use crate::onekvm::HidClient;
 
 const PACKET_MOUSE_MOVE: u32 = 0x00000008;
@@ -6,6 +7,7 @@ const PACKET_MOUSE_BUTTON: u32 = 0x00000005;
 const PACKET_MOUSE_SCROLL: u32 = 0x00000009;
 const PACKET_KEYBOARD: u32 = 0x0000000A;
 const PACKET_MULTI_CONTROLLER: u32 = 0x0000001E;
+const PACKET_ENCRYPTED_INPUT: u16 = 0x0206;
 
 const KEY_DOWN: u8 = 0x03;
 const MOUSE_DOWN: u8 = 0x06;
@@ -33,6 +35,8 @@ pub struct InputState {
     buttons: u16,
     x: u16,
     y: u16,
+    rikey: Option<[u8; 16]>,
+    iv: [u8; 16],
 }
 
 impl InputState {
@@ -44,10 +48,58 @@ impl InputState {
             buttons: 0,
             x: 0,
             y: 0,
+            rikey: None,
+            iv: [0; 16],
         }
     }
 
+    pub fn with_session_key(mut self, rikey: [u8; 16], rikeyid: u32) -> Self {
+        self.rikey = Some(rikey);
+        self.iv = session_iv(rikeyid);
+        self
+    }
+
+    fn decrypt_if_needed(&mut self, packet: &[u8]) -> std::io::Result<Vec<u8>> {
+        if packet.len() >= 8 {
+            let kind = u16::from_le_bytes(packet[0..2].try_into().unwrap());
+            let payload_len = u32::from_le_bytes(packet[4..8].try_into().unwrap()) as usize;
+            if kind == PACKET_ENCRYPTED_INPUT && packet.len() >= 8 + payload_len {
+                return self.decrypt_cbc(&packet[8..8 + payload_len]);
+            }
+        }
+        if packet.len() >= 4 {
+            let kind = u32::from_le_bytes(packet[0..4].try_into().unwrap());
+            if matches!(
+                kind,
+                PACKET_MOUSE_MOVE
+                    | PACKET_MOUSE_MOVE_REL
+                    | PACKET_MOUSE_BUTTON
+                    | PACKET_MOUSE_SCROLL
+                    | PACKET_KEYBOARD
+                    | PACKET_MULTI_CONTROLLER
+            ) {
+                return Ok(packet.to_vec());
+            }
+        }
+        if packet.len() >= 16 && packet.len() % 16 == 0 && self.rikey.is_some() {
+            if let Ok(plain) = self.decrypt_cbc(packet) {
+                return Ok(plain);
+            }
+        }
+        Ok(packet.to_vec())
+    }
+
+    fn decrypt_cbc(&mut self, ciphertext: &[u8]) -> std::io::Result<Vec<u8>> {
+        let Some(key) = self.rikey else {
+            return Ok(ciphertext.to_vec());
+        };
+        let plain = crypto::aes_cbc_decrypt(&key, &self.iv, ciphertext)?;
+        crypto::bump_iv(&mut self.iv);
+        Ok(plain)
+    }
+
     pub async fn handle(&mut self, packet: &[u8]) -> std::io::Result<()> {
+        let packet = self.decrypt_if_needed(packet)?;
         if packet.len() < 4 {
             return Ok(());
         }
@@ -245,11 +297,36 @@ fn vk_to_hid(vk: u16) -> Option<HidKey> {
 
 #[cfg(test)]
 mod tests {
-    use super::{controller_buttons, controller_hat, CTRL_A, CTRL_RIGHT, CTRL_UP};
+    use super::{controller_buttons, controller_hat, InputState, CTRL_A, CTRL_RIGHT, CTRL_UP};
 
     #[test]
     fn maps_controller_layout() {
         assert_eq!(controller_buttons(CTRL_A), 1);
         assert_eq!(controller_hat(CTRL_UP | CTRL_RIGHT), 1);
+    }
+
+    #[test]
+    fn decrypts_cbc_input_payload() {
+        let key = [0x11_u8; 16];
+        let mut state = InputState {
+            hid: crate::onekvm::HidClient::new("/dev/null".into(), crate::onekvm::Identity {
+                extension_id: "sunshine".into(),
+                token: "0".repeat(64),
+            }),
+            modifiers: 0,
+            keys: Vec::new(),
+            buttons: 0,
+            x: 0,
+            y: 0,
+            rikey: Some(key),
+            iv: crate::crypto::session_iv(7),
+        };
+        let plain = [0x08, 0, 0, 0, 1, 0, 2, 0];
+        let encrypted = crate::crypto::aes_cbc_encrypt(&key, &state.iv, &plain);
+        let mut packet = vec![0x06, 0x02, 0, 0];
+        packet.extend_from_slice(&(encrypted.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&encrypted);
+        let decrypted = state.decrypt_if_needed(&packet).unwrap();
+        assert_eq!(decrypted, plain);
     }
 }

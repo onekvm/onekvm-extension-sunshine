@@ -12,7 +12,7 @@
       "title": "Pairing",
       "i18n": {"default": "Pairing", "zh": "配对", "zh-TW": "配對"},
       "columns": 1,
-      "settings": ["unique_id", "pairing_pin", "paired_clients"]
+      "settings": ["unique_id", "pairing_pin", "client_pin", "paired_clients"]
     },
     {
       "title": "Video",

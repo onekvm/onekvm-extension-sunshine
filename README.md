@@ -38,8 +38,9 @@ then add the OneKVM address in Moonlight (HTTP port `47989`).
 ## Pair and connect
 
 Open the **Sunshine** extension page, start the service, and add the device IP
-in a Moonlight client. When pairing starts, enter the four-digit PIN shown on
-the extension page. After pairing, launch the **OneKVM** app in Moonlight.
+in a Moonlight client. Moonlight shows a four-digit PIN; enter that PIN in the
+extension page (**Moonlight PIN**) and save. After pairing, launch the
+**OneKVM** app in Moonlight.
 
 ## Development
 

@@ -1,15 +1,20 @@
-use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use aes::Aes128;
-use cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyInit};
 use rand::RngCore;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::Config;
+use crate::crypto::{self, is_pairing_pin};
 use crate::identity::HostIdentity;
 use crate::onekvm::{Codec, Identity, VideoInfo};
 
@@ -17,12 +22,22 @@ pub const APP_ID: u32 = 1;
 const APP_VERSION: &str = "7.1.431.0";
 const GFE_VERSION: &str = "3.23.0.74";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairPhase {
+    GetServerCert,
+    ClientChallenge,
+    ServerChallengeResp,
+}
+
 #[derive(Clone)]
 pub struct PendingPair {
     pub salt: Vec<u8>,
     pub client_cert: String,
     pub pin: String,
     pub server_challenge: Option<Vec<u8>>,
+    pub server_secret: Option<Vec<u8>>,
+    pub client_hash: Option<Vec<u8>>,
+    phase: PairPhase,
 }
 
 pub struct SessionRequest {
@@ -36,29 +51,76 @@ pub struct SessionRequest {
 
 pub struct NvHttp {
     pub config: Config,
+    pub config_path: PathBuf,
     pub identity: HostIdentity,
     pub onekvm: Identity,
     pub video: Mutex<VideoInfo>,
     pub pending: Mutex<Option<PendingPair>>,
     pub pin: Mutex<String>,
+    injected_pin: Mutex<Option<String>>,
+    pin_notify: Notify,
     pub launch: Mutex<Option<SessionRequest>>,
     pub launch_notify: Notify,
     pub busy: Mutex<bool>,
 }
 
 impl NvHttp {
-    pub fn new(config: Config, identity: HostIdentity, onekvm: Identity, video: VideoInfo) -> Arc<Self> {
+    pub fn new(
+        config: Config,
+        config_path: PathBuf,
+        identity: HostIdentity,
+        onekvm: Identity,
+        video: VideoInfo,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
+            config_path,
             identity,
             onekvm,
             video: Mutex::new(video),
             pending: Mutex::new(None),
             pin: Mutex::new("Waiting for a Moonlight client".to_owned()),
+            injected_pin: Mutex::new(None),
+            pin_notify: Notify::new(),
             launch: Mutex::new(None),
             launch_notify: Notify::new(),
             busy: Mutex::new(false),
         })
+    }
+
+    pub async fn submit_pin(&self, pin: String) {
+        *self.injected_pin.lock().await = Some(pin);
+        self.pin_notify.notify_waiters();
+    }
+
+    async fn wait_for_client_pin(&self) -> io::Result<String> {
+        let previous = Config::load(&self.config_path)
+            .map(|config| config.client_pin)
+            .unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(pin) = self.injected_pin.lock().await.take() {
+                if is_pairing_pin(&pin) {
+                    return Ok(pin);
+                }
+            }
+            if let Ok(config) = Config::load(&self.config_path) {
+                let pin = config.client_pin.trim().to_owned();
+                if is_pairing_pin(&pin) && pin != previous {
+                    return Ok(pin);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "pairing PIN was not entered",
+                ));
+            }
+            tokio::select! {
+                _ = self.pin_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
     }
 
     pub async fn set_pin(&self, pin: String) -> io::Result<()> {
@@ -103,10 +165,11 @@ pub async fn serve(state: Arc<NvHttp>) -> io::Result<()> {
         let state = Arc::clone(&https_state);
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
+            let local = stream.local_addr().unwrap_or(peer);
             let Ok(tls) = acceptor.accept(stream).await else {
                 return;
             };
-            if let Err(error) = serve_tls(state, tls, peer).await {
+            if let Err(error) = serve_tls(state, tls, peer, local).await {
                 eprintln!("sunshine https: {error}");
             }
         });
@@ -119,8 +182,9 @@ async fn serve_http(
     peer: SocketAddr,
     _tls: bool,
 ) -> io::Result<()> {
-    let (request, query) = read_request(&mut stream).await?;
-    let body = handle(&state, &request, &query, peer).await?;
+    let local = stream.local_addr().unwrap_or(peer);
+    let (request, query, host) = read_request(&mut stream).await?;
+    let body = handle(&state, &request, &query, peer, local, host.as_deref(), false).await?;
     write_http(&mut stream, &body).await
 }
 
@@ -128,16 +192,17 @@ async fn serve_tls<S>(
     state: Arc<NvHttp>,
     mut stream: S,
     peer: SocketAddr,
+    local: SocketAddr,
 ) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let (request, query) = read_request(&mut stream).await?;
-    let body = handle(&state, &request, &query, peer).await?;
+    let (request, query, host) = read_request(&mut stream).await?;
+    let body = handle(&state, &request, &query, peer, local, host.as_deref(), true).await?;
     write_http(&mut stream, &body).await
 }
 
-async fn read_request<S>(stream: &mut S) -> io::Result<(String, HashMap<String, String>)>
+async fn read_request<S>(stream: &mut S) -> io::Result<(String, HashMap<String, String>, Option<String>)>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
@@ -163,10 +228,21 @@ where
         }
     }
     let text = String::from_utf8_lossy(&buffer);
-    let line = text.lines().next().unwrap_or_default();
+    let mut lines = text.lines();
+    let line = lines.next().unwrap_or_default();
     let path = line.split_whitespace().nth(1).unwrap_or("/");
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
-    Ok((path.to_owned(), parse_query(query)))
+    let mut host = None;
+    for header in lines {
+        let Some((name, value)) = header.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("host") {
+            host = Some(value.trim().to_owned());
+            break;
+        }
+    }
+    Ok((path.to_owned(), parse_query(query), host))
 }
 
 async fn write_http<S>(stream: &mut S, body: &str) -> io::Result<()>
@@ -186,17 +262,37 @@ async fn handle(
     path: &str,
     query: &HashMap<String, String>,
     peer: SocketAddr,
+    local: SocketAddr,
+    host: Option<&str>,
+    tls: bool,
 ) -> io::Result<String> {
     let path = path.trim_end_matches('/');
     match path {
         "/serverinfo" => serverinfo(state).await,
         "/pair" => pair(state, query).await,
         "/unpair" => {
+            if !tls || !state.identity.is_paired("", None)? {
+                return Ok(xml("401", "<error>client is not paired</error>"));
+            }
+            state.identity.unpair_all()?;
+            state
+                .set_pin("Waiting for a Moonlight client".to_owned())
+                .await?;
             Ok(xml("200", "<unpair>1</unpair>"))
         }
-        "/applist" => Ok(applist()),
+        "/applist" => {
+            if !tls || !state.identity.is_paired("", None)? {
+                return Ok(xml("401", "<error>client is not paired</error>"));
+            }
+            Ok(applist())
+        }
         "/appasset" => Ok(xml("200", "")),
-        "/launch" | "/resume" => launch(state, query, peer).await,
+        "/launch" | "/resume" => {
+            if !tls {
+                return Ok(xml("401", "<error>HTTPS required</error>"));
+            }
+            launch(state, query, peer, local, host).await
+        }
         "/cancel" => {
             *state.busy.lock().await = false;
             Ok(xml("200", "<cancel>1</cancel>"))
@@ -265,7 +361,12 @@ async fn launch(
     state: &NvHttp,
     query: &HashMap<String, String>,
     peer: SocketAddr,
+    local: SocketAddr,
+    host: Option<&str>,
 ) -> io::Result<String> {
+    if !state.identity.is_paired("", None)? {
+        return Ok(xml("401", "<error>client is not paired</error>"));
+    }
     let rikey = parse_rikey(query.get("rikey").map(String::as_str).unwrap_or_default())?;
     let rikeyid = query
         .get("rikeyid")
@@ -286,109 +387,216 @@ async fn launch(
     Ok(xml(
         "200",
         &format!(
-            "<gamesession>1</gamesession><sessionUrl0>rtsp://{}:{}</sessionUrl0>",
-            peer.ip(),
-            state.config.rtsp_port
+            "<gamesession>1</gamesession><sessionUrl0>{}</sessionUrl0>",
+            rtsp_session_url(local, host, state.config.rtsp_port)
         ),
     ))
+}
+
+pub fn rtsp_session_url(local: SocketAddr, host: Option<&str>, port: u16) -> String {
+    let hostname = if !local.ip().is_unspecified() {
+        if local.is_ipv6() {
+            format!("[{}]", local.ip())
+        } else {
+            local.ip().to_string()
+        }
+    } else {
+        host_name(host).to_owned()
+    };
+    format!("rtsp://{hostname}:{port}")
+}
+
+fn host_name(host: Option<&str>) -> &str {
+    let Some(header) = host else {
+        return "127.0.0.1";
+    };
+    if let Some(rest) = header.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("127.0.0.1");
+    }
+    match header.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => name,
+        _ => header,
+    }
 }
 
 async fn pair(state: &NvHttp, query: &HashMap<String, String>) -> io::Result<String> {
     let phrase = query.get("phrase").map(String::as_str).unwrap_or_default();
     match phrase {
-        "getservercert" => {
-            let salt = hex::decode(query.get("salt").map(String::as_str).unwrap_or_default())
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            let client_cert = query
-                .get("clientcert")
-                .cloned()
-                .unwrap_or_default();
-            let pin = random_pin();
-            state.set_pin(pin.clone()).await?;
-            *state.pending.lock().await = Some(PendingPair {
-                salt,
-                client_cert,
-                pin,
-                server_challenge: None,
-            });
-            Ok(xml(
-                "200",
-                &format!(
-                    "<paired>0</paired><plaincert>{}</plaincert>",
-                    hex::encode_upper(&state.identity.cert_der)
-                ),
-            ))
-        }
-        "clientchallenge" => {
-            let mut pending = state.pending.lock().await;
-            let Some(pair) = pending.as_mut() else {
-                return Ok(xml("400", "<paired>0</paired>"));
-            };
-            let key = pairing_key(&pair.salt, &pair.pin);
-            let challenge = hex::decode(
-                query
-                    .get("clientchallenge")
-                    .map(String::as_str)
-                    .unwrap_or_default(),
-            )
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            let decrypted = aes_ecb_decrypt(&key, &challenge)?;
-            let mut hash = Sha256::new();
-            hash.update(&decrypted);
-            hash.update(&state.identity.cert_der);
-            let hashed = hash.finalize();
-            let mut server_challenge = vec![0_u8; 16];
-            rand::thread_rng().fill_bytes(&mut server_challenge);
-            pair.server_challenge = Some(server_challenge.clone());
-            let mut plain = server_challenge;
-            plain.extend_from_slice(&hashed);
-            let encrypted = aes_ecb_encrypt(&key, &plain);
-            Ok(xml(
-                "200",
-                &format!(
-                    "<paired>0</paired><challengeresponse>{}</challengeresponse>",
-                    hex::encode_upper(encrypted)
-                ),
-            ))
-        }
-        "serverchallengeresp" => Ok(xml("200", "<paired>0</paired><pairingsecret>00</pairingsecret>")),
-        "clientpairingsecret" => {
-            let pending = state.pending.lock().await.take();
-            let Some(pair) = pending else {
-                return Ok(xml("400", "<paired>0</paired>"));
-            };
-            state.identity.pair_client(pair.client_cert)?;
-            state
-                .set_pin("Paired. Start a stream from Moonlight.".to_owned())
-                .await?;
-            Ok(xml("200", "<paired>1</paired>"))
-        }
+        "getservercert" => pair_getservercert(state, query).await,
+        "clientchallenge" => pair_clientchallenge(state, query).await,
+        "serverchallengeresp" => pair_serverchallengeresp(state, query).await,
+        "clientpairingsecret" => pair_clientpairingsecret(state, query).await,
+        "pairchallenge" => Ok(xml("200", "<paired>1</paired>")),
         _ => Ok(xml("200", "<paired>0</paired>")),
     }
 }
 
-pub fn pairing_key(salt: &[u8], pin: &str) -> [u8; 16] {
-    let mut hash = Sha256::new();
-    hash.update(salt);
-    hash.update(pin.as_bytes());
-    let digest = hash.finalize();
-    let mut key = [0_u8; 16];
-    key.copy_from_slice(&digest[..16]);
-    key
+async fn fail_pair(state: &NvHttp, message: &str) -> io::Result<String> {
+    *state.pending.lock().await = None;
+    state
+        .set_pin("Waiting for a Moonlight client".to_owned())
+        .await?;
+    Ok(xml("400", &format!("<paired>0</paired><error>{message}</error>")))
 }
 
-pub fn aes_ecb_encrypt(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    ecb::Encryptor::<Aes128>::new(key.into()).encrypt_padded_vec_mut::<Pkcs7>(data)
+async fn pair_getservercert(state: &NvHttp, query: &HashMap<String, String>) -> io::Result<String> {
+    let salt = hex::decode(query.get("salt").map(String::as_str).unwrap_or_default())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if salt.len() < 16 {
+        return fail_pair(state, "salt too short").await;
+    }
+    let client_cert = decode_client_cert(query.get("clientcert").map(String::as_str).unwrap_or_default())?;
+    state
+        .set_pin("Enter the PIN shown in Moonlight".to_owned())
+        .await?;
+    let pin = match state.wait_for_client_pin().await {
+        Ok(pin) => pin,
+        Err(_) => return fail_pair(state, "pairing PIN was not entered").await,
+    };
+    *state.pending.lock().await = Some(PendingPair {
+        salt,
+        client_cert,
+        pin,
+        server_challenge: None,
+        server_secret: None,
+        client_hash: None,
+        phase: PairPhase::GetServerCert,
+    });
+    Ok(xml(
+        "200",
+        &format!(
+            "<paired>1</paired><plaincert>{}</plaincert>",
+            hex::encode_upper(state.identity.cert_pem.as_bytes())
+        ),
+    ))
 }
 
-pub fn aes_ecb_decrypt(key: &[u8; 16], data: &[u8]) -> io::Result<Vec<u8>> {
-    ecb::Decryptor::<Aes128>::new(key.into())
-        .decrypt_padded_vec_mut::<Pkcs7>(data)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+async fn pair_clientchallenge(state: &NvHttp, query: &HashMap<String, String>) -> io::Result<String> {
+    let mut pending = state.pending.lock().await;
+    let Some(pair) = pending.as_mut() else {
+        drop(pending);
+        return fail_pair(state, "no pairing session").await;
+    };
+    if pair.phase != PairPhase::GetServerCert {
+        drop(pending);
+        return fail_pair(state, "out of order clientchallenge").await;
+    }
+    let key = crypto::pairing_key(&pair.salt, &pair.pin);
+    let challenge = hex::decode(
+        query
+            .get("clientchallenge")
+            .map(String::as_str)
+            .unwrap_or_default(),
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let decrypted = crypto::aes_ecb_decrypt(&key, &challenge)?;
+    let server_sig = state.identity.certificate_signature()?;
+    let mut server_secret = vec![0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut server_secret);
+    let hashed = crypto::sha256(&[&decrypted, &server_sig, &server_secret]);
+    let mut server_challenge = vec![0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut server_challenge);
+    let mut plain = hashed;
+    plain.extend_from_slice(&server_challenge);
+    let encrypted = crypto::aes_ecb_encrypt(&key, &plain)?;
+    pair.server_challenge = Some(server_challenge);
+    pair.server_secret = Some(server_secret);
+    pair.phase = PairPhase::ClientChallenge;
+    Ok(xml(
+        "200",
+        &format!(
+            "<paired>1</paired><challengeresponse>{}</challengeresponse>",
+            hex::encode_upper(encrypted)
+        ),
+    ))
 }
 
-fn random_pin() -> String {
-    format!("{:04}", rand::random::<u16>() % 10000)
+async fn pair_serverchallengeresp(state: &NvHttp, query: &HashMap<String, String>) -> io::Result<String> {
+    let mut pending = state.pending.lock().await;
+    let Some(pair) = pending.as_mut() else {
+        drop(pending);
+        return fail_pair(state, "no pairing session").await;
+    };
+    if pair.phase != PairPhase::ClientChallenge {
+        drop(pending);
+        return fail_pair(state, "out of order serverchallengeresp").await;
+    }
+    let Some(server_secret) = pair.server_secret.clone() else {
+        drop(pending);
+        return fail_pair(state, "missing server secret").await;
+    };
+    let key = crypto::pairing_key(&pair.salt, &pair.pin);
+    let encrypted = hex::decode(
+        query
+            .get("serverchallengeresp")
+            .map(String::as_str)
+            .unwrap_or_default(),
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let decrypted = crypto::aes_ecb_decrypt(&key, &encrypted)?;
+    pair.client_hash = Some(decrypted);
+    pair.phase = PairPhase::ServerChallengeResp;
+    let signature = state.identity.sign256(&server_secret)?;
+    let mut pairing_secret = server_secret;
+    pairing_secret.extend_from_slice(&signature);
+    Ok(xml(
+        "200",
+        &format!(
+            "<paired>1</paired><pairingsecret>{}</pairingsecret>",
+            hex::encode_upper(pairing_secret)
+        ),
+    ))
+}
+
+async fn pair_clientpairingsecret(state: &NvHttp, query: &HashMap<String, String>) -> io::Result<String> {
+    let pending = state.pending.lock().await.take();
+    let Some(pair) = pending else {
+        return fail_pair(state, "no pairing session").await;
+    };
+    if pair.phase != PairPhase::ServerChallengeResp {
+        return fail_pair(state, "out of order clientpairingsecret").await;
+    }
+    let secret = hex::decode(
+        query
+            .get("clientpairingsecret")
+            .map(String::as_str)
+            .unwrap_or_default(),
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if secret.len() <= 16 {
+        return fail_pair(state, "client pairing secret too short").await;
+    }
+    let client_secret = &secret[..16];
+    let client_signature = &secret[16..];
+    let Some(server_challenge) = pair.server_challenge.as_deref() else {
+        return fail_pair(state, "missing server challenge").await;
+    };
+    let Some(client_hash) = pair.client_hash.as_deref() else {
+        return fail_pair(state, "missing client hash").await;
+    };
+    let client_cert_sig = HostIdentity::client_certificate_signature(&pair.client_cert)?;
+    let expected = crypto::sha256(&[server_challenge, &client_cert_sig, client_secret]);
+    let verified = HostIdentity::verify_client_secret(&pair.client_cert, client_secret, client_signature)?;
+    if expected != client_hash || !verified {
+        return fail_pair(state, "client pairing secret mismatch").await;
+    }
+    state.identity.pair_client(pair.client_cert)?;
+    state
+        .set_pin("Paired. Start a stream from Moonlight.".to_owned())
+        .await?;
+    Ok(xml("200", "<paired>1</paired>"))
+}
+
+fn decode_client_cert(value: &str) -> io::Result<String> {
+    if value.contains("BEGIN CERTIFICATE") {
+        return Ok(value.to_owned());
+    }
+    let decoded = hex::decode(value)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if decoded.windows(27).any(|window| window == b"-----BEGIN CERTIFICATE-----") {
+        return Ok(String::from_utf8_lossy(&decoded).into_owned());
+    }
+    Ok(crate::identity::pem_block("CERTIFICATE", &decoded))
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {
@@ -451,18 +659,73 @@ fn xml(status: &str, body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{aes_ecb_decrypt, aes_ecb_encrypt, pairing_key, parse_mode};
-
-    #[test]
-    fn pairing_roundtrip() {
-        let key = pairing_key(b"salt-bytes-here!", "1234");
-        let encrypted = aes_ecb_encrypt(&key, b"challenge-data!!");
-        let decrypted = aes_ecb_decrypt(&key, &encrypted).unwrap();
-        assert_eq!(decrypted, b"challenge-data!!");
-    }
+    use super::{host_name, parse_mode, rtsp_session_url};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     #[test]
     fn parses_stream_mode() {
         assert_eq!(parse_mode("1280x720x60"), (1280, 720, 60));
+    }
+
+    #[test]
+    fn session_url_uses_local_address() {
+        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 100, 99, 137)), 47984);
+        assert_eq!(
+            rtsp_session_url(local, Some("192.0.2.8:47984"), 48010),
+            "rtsp://192.0.2.137:48010"
+        );
+    }
+
+    #[test]
+    fn session_url_falls_back_to_host_header() {
+        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 47984);
+        assert_eq!(
+            rtsp_session_url(local, Some("192.0.2.137:47989"), 48010),
+            "rtsp://192.0.2.137:48010"
+        );
+        assert_eq!(host_name(Some("[fe80::1]:47989")), "fe80::1");
+    }
+
+    #[tokio::test]
+    async fn skipped_pairing_secret_is_rejected() {
+        use crate::config::Config;
+        use crate::identity::HostIdentity;
+        use crate::onekvm::{Codec, Identity, VideoInfo};
+        use super::{pair, NvHttp};
+        use std::collections::HashMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "onekvm-sunshine-pair-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("ONEKVM_EXTENSION_DATA", &dir);
+        let identity = HostIdentity::load_from(&dir).unwrap();
+        identity.unpair_all().unwrap();
+        let state = NvHttp::new(
+            Config::default(),
+            dir.join("config.json"),
+            identity,
+            Identity {
+                extension_id: "sunshine".into(),
+                token: "0".repeat(64),
+            },
+            VideoInfo {
+                codec: Codec::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            },
+        );
+        let mut query = HashMap::new();
+        query.insert("phrase".into(), "clientpairingsecret".into());
+        let body = pair(&state, &query).await.unwrap();
+        assert!(body.contains("status_code=\"400\""), "{body}");
+        assert_eq!(state.identity.paired_count().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

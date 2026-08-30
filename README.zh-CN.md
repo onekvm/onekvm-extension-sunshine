@@ -36,8 +36,8 @@ Sunshine 服务默认关闭。在扩展设置中启用后，在 Moonlight 里添
 ## 配对与连接
 
 打开 **Sunshine** 扩展页并启动服务，然后在 Moonlight 客户端中加入设备 IP。
-开始配对时输入扩展页上的四位 PIN。配对完成后启动 Moonlight 中的 **OneKVM**
-应用。
+Moonlight 会显示四位 PIN；把这个 PIN 填进扩展页的 **Moonlight PIN** 并保存。
+配对完成后启动 Moonlight 中的 **OneKVM** 应用。
 
 ## 开发
 

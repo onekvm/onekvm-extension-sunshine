@@ -88,6 +88,28 @@ impl HostIdentity {
         save_clients(&clients)
     }
 
+    pub fn unpair_all(&self) -> io::Result<()> {
+        save_clients(&PairedClients::default())
+    }
+
+    pub fn certificate_signature(&self) -> io::Result<Vec<u8>> {
+        crate::crypto::x509_signature(&self.cert_der)
+    }
+
+    pub fn sign256(&self, data: &[u8]) -> io::Result<Vec<u8>> {
+        crate::crypto::sign256(&self.key_der, data)
+    }
+
+    pub fn verify_client_secret(cert_pem: &str, secret: &[u8], signature: &[u8]) -> io::Result<bool> {
+        let der = rustls_pemfile_certs(cert_pem)?;
+        let spki = crate::crypto::x509_spki(&der)?;
+        Ok(crate::crypto::verify256(&spki, secret, signature))
+    }
+
+    pub fn client_certificate_signature(cert_pem: &str) -> io::Result<Vec<u8>> {
+        crate::crypto::x509_signature(&rustls_pemfile_certs(cert_pem)?)
+    }
+
     pub fn publish_settings(&self, pairing_pin: &str) -> io::Result<()> {
         let root = data_root();
         let paired = self.paired_count()?;
@@ -231,7 +253,7 @@ fn base64_decode(value: &str) -> io::Result<Vec<u8>> {
     Ok(output)
 }
 
-fn pem_block(kind: &str, der: &[u8]) -> String {
+pub(crate) fn pem_block(kind: &str, der: &[u8]) -> String {
     let mut body = String::new();
     let encoded = base64_encode(der);
     for chunk in encoded.as_bytes().chunks(64) {
@@ -301,4 +323,31 @@ fn write_file(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     permissions.set_mode(mode);
     file.set_permissions(permissions)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HostIdentity;
+    use crate::crypto;
+
+    #[test]
+    fn signs_and_parses_generated_certificate() {
+        let dir = std::env::temp_dir().join(format!(
+            "onekvm-sunshine-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let identity = HostIdentity::load_from(&dir).unwrap();
+        let signature = identity.certificate_signature().unwrap();
+        assert!(!signature.is_empty());
+        let spki = crypto::x509_spki(&identity.cert_der).unwrap();
+        let secret = [9_u8; 16];
+        let signed = identity.sign256(&secret).unwrap();
+        assert!(crypto::verify256(&spki, &secret, &signed));
+        assert!(!crypto::verify256(&spki, b"other-data", &signed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
