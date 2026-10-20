@@ -28,8 +28,8 @@ The package name is `onekvm-extension-sunshine`. Install it through your
 OneKVM distribution package or image, then manage it with the plugin manager:
 
 ```sh
-onekvm-plugin-manager enable sunshine
-onekvm-plugin-manager disable sunshine
+onekvm-extension enable sunshine
+onekvm-extension disable sunshine
 ```
 
 The Sunshine service is off by default. Enable it in the extension settings,

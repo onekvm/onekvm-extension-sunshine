@@ -26,8 +26,8 @@ USB 手柄功能在 Core 里。先在高级设置中打开 **WebHID 手柄**，M
 插件管理器管理：
 
 ```sh
-onekvm-plugin-manager enable sunshine
-onekvm-plugin-manager disable sunshine
+onekvm-extension enable sunshine
+onekvm-extension disable sunshine
 ```
 
 Sunshine 服务默认关闭。在扩展设置中启用后，在 Moonlight 里添加 OneKVM 地址
