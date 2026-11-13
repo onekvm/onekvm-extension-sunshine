@@ -669,10 +669,10 @@ mod tests {
 
     #[test]
     fn session_url_uses_local_address() {
-        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 100, 99, 137)), 47984);
+        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 47984);
         assert_eq!(
-            rtsp_session_url(local, Some("192.0.2.8:47984"), 48010),
-            "rtsp://192.0.2.137:48010"
+            rtsp_session_url(local, Some("192.168.1.8:47984"), 48010),
+            "rtsp://192.168.1.20:48010"
         );
     }
 
@@ -680,8 +680,8 @@ mod tests {
     fn session_url_falls_back_to_host_header() {
         let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 47984);
         assert_eq!(
-            rtsp_session_url(local, Some("192.0.2.137:47989"), 48010),
-            "rtsp://192.0.2.137:48010"
+            rtsp_session_url(local, Some("192.168.1.20:47989"), 48010),
+            "rtsp://192.168.1.20:48010"
         );
         assert_eq!(host_name(Some("[fe80::1]:47989")), "fe80::1");
     }
