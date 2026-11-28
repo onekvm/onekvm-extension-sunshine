@@ -430,7 +430,16 @@ fn host_name(host: Option<&str>) -> &str {
 }
 
 async fn pair(state: &NvHttp, query: &HashMap<String, String>) -> io::Result<String> {
-    let phrase = query.get("phrase").map(String::as_str).unwrap_or_default();
+    // Moonlight identifies the three challenge exchanges by their parameter.
+    let phrase = query
+        .get("phrase")
+        .map(String::as_str)
+        .or_else(|| {
+            ["clientchallenge", "serverchallengeresp", "clientpairingsecret"]
+                .into_iter()
+                .find(|phase| query.contains_key(*phase))
+        })
+        .unwrap_or_default();
     match phrase {
         "getservercert" => pair_getservercert(state, query).await,
         "clientchallenge" => pair_clientchallenge(state, query).await,
