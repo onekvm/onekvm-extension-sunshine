@@ -1,13 +1,23 @@
 mod config;
 mod crypto;
+mod health;
 mod identity;
 mod input;
 mod nvhttp;
 mod onekvm;
 mod rtsp;
 mod stream;
+mod userdata;
 
-use std::{env, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    env,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+};
+
+use tokio::net::TcpListener;
 
 use config::Config;
 
@@ -53,6 +63,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if health {
+        let config = Config::load_existing(&config_path)?;
+        config.validate()?;
+        if config.service_enabled {
+            health::check(&config).await?;
+        }
         return Ok(());
     }
 
@@ -65,8 +80,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let onekvm_identity = onekvm::Identity::load()?;
+    let bind = config.listen_address.parse::<IpAddr>()?;
+    let http = TcpListener::bind(SocketAddr::new(bind, config.http_port)).await?;
+    let https = TcpListener::bind(SocketAddr::new(bind, config.https_port)).await?;
+    let rtsp = TcpListener::bind(SocketAddr::new(bind, config.rtsp_port)).await?;
     let host = identity::HostIdentity::load()?;
-    host.publish_settings("Waiting for a Moonlight client")?;
+    let tls = host.tls_config()?;
+    host.paired_count()?;
     let video = match onekvm::query_video_info(
         &config.media_socket,
         &onekvm_identity,
@@ -83,11 +103,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
     let state = nvhttp::NvHttp::new(config, config_path, host, onekvm_identity, video);
+    state.set_pin(nvhttp::WAITING_FOR_CLIENT);
     let http_state = Arc::clone(&state);
     let rtsp_state = Arc::clone(&state);
     tokio::select! {
-        result = nvhttp::serve(http_state) => result?,
-        result = rtsp::serve(rtsp_state) => result?,
+        result = nvhttp::serve(http_state, http, https, tls) => result?,
+        result = rtsp::serve(rtsp_state, rtsp) => result?,
         _ = tokio::signal::ctrl_c() => {}
     }
     Ok(())

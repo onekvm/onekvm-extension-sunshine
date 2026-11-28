@@ -1,5 +1,5 @@
 {
-  "manifest_version": 1,
+  "manifest_version": 2,
   "id": "sunshine",
   "i18n": {
     "default": {
@@ -20,10 +20,11 @@
   "architecture": "@ARCH@",
   "kind": "protocol",
   "settings_reload": "watch",
+  "settings_output": "runtime",
   "author": "OneKVM",
   "homepage": "https://github.com/onekvm/onekvm-extension-sunshine",
   "entrypoint": "bin/onekvm-protocol-sunshine",
-  "permissions": ["network"],
+  "permissions": ["network", "storage-transaction-write"],
   "capabilities": ["video.encoded", "hid"],
   "video": {"settings": "all", "mode_select": ["h264", "h265"]},
   "services": [{
@@ -58,7 +59,7 @@
       "unique_id": {"type": "string", "title": "Host unique ID", "i18n": {"default": "Host unique ID", "zh": "主机唯一 ID", "zh-TW": "主機唯一 ID"}, "default": "Generated on first service start", "maxLength": 64, "readOnly": true},
       "pairing_pin": {"type": "string", "title": "Pairing status", "i18n": {"default": "Pairing status", "zh": "配对状态", "zh-TW": "配對狀態"}, "default": "Waiting for a Moonlight client", "maxLength": 64, "readOnly": true},
       "client_pin": {"type": "string", "title": "Moonlight PIN", "i18n": {"default": "Moonlight PIN", "zh": "Moonlight PIN", "zh-TW": "Moonlight PIN"}, "default": "", "maxLength": 4},
-      "paired_clients": {"type": "integer", "title": "Paired clients", "i18n": {"default": "Paired clients", "zh": "已配对客户端", "zh-TW": "已配對用戶端"}, "default": 0, "minimum": 0, "maximum": 32, "readOnly": true},
+      "paired_clients": {"type": "integer", "title": "Paired clients", "i18n": {"default": "Paired clients", "zh": "已配对客户端", "zh-TW": "已配對用戶端"}, "default": 0, "minimum": 0, "readOnly": true},
       "codec": {"type": "string", "title": "Video mode", "i18n": {"default": "Video mode", "zh": "视频模式", "zh-TW": "視訊模式"}, "enum": ["h264", "h265"], "default": "h264"},
       "fps": {"type": "integer", "title": "Frame rate", "i18n": {"default": "Frame rate", "zh": "帧率", "zh-TW": "影格率"}, "default": 60, "minimum": 1, "maximum": 60},
       "quality_factor": {"type": "number", "title": "Quality budget", "i18n": {"default": "Quality budget", "zh": "画质预算", "zh-TW": "畫質預算"}, "default": 1.0, "minimum": 0.1, "maximum": 1.0},
@@ -75,6 +76,6 @@
   "healthcheck": {
     "type": "exec",
     "command": ["bin/onekvm-protocol-sunshine", "--health"],
-    "timeout_seconds": 5
+    "timeout_seconds": 30
   }
 }

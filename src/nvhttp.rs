@@ -8,6 +8,7 @@ use std::{
 };
 
 use rand::RngCore;
+use rustls::ServerConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify};
@@ -21,6 +22,7 @@ use crate::onekvm::{Codec, Identity, VideoInfo};
 pub const APP_ID: u32 = 1;
 const APP_VERSION: &str = "7.1.431.0";
 const GFE_VERSION: &str = "3.23.0.74";
+pub const WAITING_FOR_CLIENT: &str = "Waiting for a Moonlight client";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PairPhase {
@@ -31,6 +33,7 @@ enum PairPhase {
 
 #[derive(Clone)]
 pub struct PendingPair {
+    unique_id: String,
     pub salt: Vec<u8>,
     pub client_cert: String,
     pub pin: String,
@@ -56,7 +59,7 @@ pub struct NvHttp {
     pub onekvm: Identity,
     pub video: Mutex<VideoInfo>,
     pub pending: Mutex<Option<PendingPair>>,
-    pub pin: Mutex<String>,
+    pair_confirmation: Mutex<Option<String>>,
     injected_pin: Mutex<Option<String>>,
     pin_notify: Notify,
     pub launch: Mutex<Option<SessionRequest>>,
@@ -79,7 +82,7 @@ impl NvHttp {
             onekvm,
             video: Mutex::new(video),
             pending: Mutex::new(None),
-            pin: Mutex::new("Waiting for a Moonlight client".to_owned()),
+            pair_confirmation: Mutex::new(None),
             injected_pin: Mutex::new(None),
             pin_notify: Notify::new(),
             launch: Mutex::new(None),
@@ -123,9 +126,10 @@ impl NvHttp {
         }
     }
 
-    pub async fn set_pin(&self, pin: String) -> io::Result<()> {
-        *self.pin.lock().await = pin.clone();
-        self.identity.publish_settings(&pin)
+    pub fn set_pin(&self, pin: &str) {
+        if let Err(error) = self.identity.publish_settings(pin) {
+            eprintln!("sunshine: publish settings: {error}");
+        }
     }
 
     pub async fn take_launch(&self) -> SessionRequest {
@@ -138,11 +142,13 @@ impl NvHttp {
     }
 }
 
-pub async fn serve(state: Arc<NvHttp>) -> io::Result<()> {
-    let bind = state.config.listen_address.clone();
-    let http = TcpListener::bind((bind.as_str(), state.config.http_port)).await?;
-    let https = TcpListener::bind((bind.as_str(), state.config.https_port)).await?;
-    let acceptor = TlsAcceptor::from(state.identity.tls_config()?);
+pub async fn serve(
+    state: Arc<NvHttp>,
+    http: TcpListener,
+    https: TcpListener,
+    tls: Arc<ServerConfig>,
+) -> io::Result<()> {
+    let acceptor = TlsAcceptor::from(tls);
     let http_state = Arc::clone(&state);
     let https_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -274,10 +280,14 @@ async fn handle(
             if !tls || !state.identity.is_paired("", None)? {
                 return Ok(xml("401", "<error>client is not paired</error>"));
             }
-            state.identity.unpair_all()?;
-            state
-                .set_pin("Waiting for a Moonlight client".to_owned())
-                .await?;
+            let mut confirmation = state.pair_confirmation.lock().await;
+            let identity = state.identity.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || identity.unpair_all()).await? {
+                eprintln!("sunshine: unpair clients: {error}");
+                return Ok(xml("500", "<unpair>0</unpair><error>could not save paired clients</error>"));
+            }
+            *confirmation = None;
+            state.set_pin(WAITING_FOR_CLIENT);
             Ok(xml("200", "<unpair>1</unpair>"))
         }
         "/applist" => {
@@ -426,16 +436,23 @@ async fn pair(state: &NvHttp, query: &HashMap<String, String>) -> io::Result<Str
         "clientchallenge" => pair_clientchallenge(state, query).await,
         "serverchallengeresp" => pair_serverchallengeresp(state, query).await,
         "clientpairingsecret" => pair_clientpairingsecret(state, query).await,
-        "pairchallenge" => Ok(xml("200", "<paired>1</paired>")),
+        "pairchallenge" => {
+            let client = query.get("uniqueid").map(String::as_str).unwrap_or_default();
+            let confirmation = state.pair_confirmation.lock().await;
+            let info = if confirmation.as_deref() == Some(client) {
+                "<paired>1</paired>"
+            } else {
+                "<paired>0</paired>"
+            };
+            Ok(xml("200", info))
+        }
         _ => Ok(xml("200", "<paired>0</paired>")),
     }
 }
 
 async fn fail_pair(state: &NvHttp, message: &str) -> io::Result<String> {
     *state.pending.lock().await = None;
-    state
-        .set_pin("Waiting for a Moonlight client".to_owned())
-        .await?;
+    state.set_pin(WAITING_FOR_CLIENT);
     Ok(xml("400", &format!("<paired>0</paired><error>{message}</error>")))
 }
 
@@ -446,14 +463,14 @@ async fn pair_getservercert(state: &NvHttp, query: &HashMap<String, String>) -> 
         return fail_pair(state, "salt too short").await;
     }
     let client_cert = decode_client_cert(query.get("clientcert").map(String::as_str).unwrap_or_default())?;
-    state
-        .set_pin("Enter the PIN shown in Moonlight".to_owned())
-        .await?;
+    *state.pair_confirmation.lock().await = None;
+    state.set_pin("Enter the PIN shown in Moonlight");
     let pin = match state.wait_for_client_pin().await {
         Ok(pin) => pin,
         Err(_) => return fail_pair(state, "pairing PIN was not entered").await,
     };
     *state.pending.lock().await = Some(PendingPair {
+        unique_id: query.get("uniqueid").cloned().unwrap_or_default(),
         salt,
         client_cert,
         pin,
@@ -580,10 +597,16 @@ async fn pair_clientpairingsecret(state: &NvHttp, query: &HashMap<String, String
     if expected != client_hash || !verified {
         return fail_pair(state, "client pairing secret mismatch").await;
     }
-    state.identity.pair_client(pair.client_cert)?;
-    state
-        .set_pin("Paired. Start a stream from Moonlight.".to_owned())
-        .await?;
+    let mut confirmation = state.pair_confirmation.lock().await;
+    let identity = state.identity.clone();
+    let result = tokio::task::spawn_blocking(move || identity.pair_client(pair.client_cert)).await?;
+    if let Err(error) = result {
+        eprintln!("sunshine: pair client: {error}");
+        state.set_pin(WAITING_FOR_CLIENT);
+        return Ok(xml("500", "<paired>0</paired><error>could not save paired clients</error>"));
+    }
+    *confirmation = Some(pair.unique_id);
+    state.set_pin("Paired. Start a stream from Moonlight.");
     Ok(xml("200", "<paired>1</paired>"))
 }
 

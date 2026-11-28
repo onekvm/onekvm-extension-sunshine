@@ -1,6 +1,7 @@
 use std::{
-    env, fs, io,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    env, fs,
+    io::{self, Write},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -44,17 +45,27 @@ impl HostIdentity {
     }
 
     pub fn load_from(root: &Path) -> io::Result<Self> {
-        fs::create_dir_all(root)?;
         let path = root.join(IDENTITY_FILE);
-        match fs::read(&path) {
-            Ok(data) => Self::decode(&data),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let identity = Self::generate()?;
-                identity.store(&path)?;
-                Ok(identity)
-            }
-            Err(error) => Err(error),
+        if let Some(identity) = read_optional(&path)? {
+            return Self::decode(&identity);
         }
+
+        // Key generation can outlast the manager's write window on C906.
+        let identity = Self::generate()?;
+        let data = identity.encode()?;
+        crate::userdata::write(|| {
+            fs::create_dir_all(root)?;
+            let directory = lock_directory(root)?;
+            if let Some(existing) = read_optional(&path)? {
+                return Self::decode(&existing);
+            }
+            replace_file(&path, &data, 0o600, Some(&directory))?;
+            Ok(identity)
+        })
+    }
+
+    pub fn stored_unique_id() -> io::Result<String> {
+        Ok(decode_json::<StoredIdentity>(&fs::read(data_root().join(IDENTITY_FILE))?)?.unique_id)
     }
 
     pub fn tls_config(&self) -> io::Result<Arc<ServerConfig>> {
@@ -81,15 +92,21 @@ impl HostIdentity {
     }
 
     pub fn pair_client(&self, cert_pem: String) -> io::Result<()> {
-        let mut clients = load_clients()?;
-        if !clients.certs.iter().any(|stored| stored == &cert_pem) {
+        update_clients(|clients| {
+            if clients.certs.contains(&cert_pem) {
+                return false;
+            }
             clients.certs.push(cert_pem);
-        }
-        save_clients(&clients)
+            true
+        })
     }
 
     pub fn unpair_all(&self) -> io::Result<()> {
-        save_clients(&PairedClients::default())
+        update_clients(|clients| {
+            let changed = !clients.certs.is_empty();
+            clients.certs.clear();
+            changed
+        })
     }
 
     pub fn certificate_signature(&self) -> io::Result<Vec<u8>> {
@@ -111,15 +128,23 @@ impl HostIdentity {
     }
 
     pub fn publish_settings(&self, pairing_pin: &str) -> io::Result<()> {
-        let root = data_root();
+        let path = env::var_os("ONEKVM_EXTENSION_SETTINGS_OUTPUT")
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("ONEKVM_EXTENSION_SOCKET")
+                    .map(|path| PathBuf::from(path).join(SETTINGS_OUTPUT_FILE))
+            })
+            .unwrap_or_else(|| data_root().join(SETTINGS_OUTPUT_FILE));
         let paired = self.paired_count()?;
-        let data = serde_json::to_vec_pretty(&serde_json::json!({
+        let data = encode_json(&serde_json::json!({
             "unique_id": self.unique_id,
             "pairing_pin": pairing_pin,
             "paired_clients": paired,
-        }))
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        write_file(&root.join(SETTINGS_OUTPUT_FILE), &data, 0o640)
+        }))?;
+        if read_optional(&path)?.as_deref() == Some(data.as_slice()) {
+            return Ok(());
+        }
+        replace_file(&path, &data, 0o640, None)
     }
 
     fn generate() -> io::Result<Self> {
@@ -151,8 +176,7 @@ impl HostIdentity {
     }
 
     fn decode(data: &[u8]) -> io::Result<Self> {
-        let stored: StoredIdentity = serde_json::from_slice(data)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let stored: StoredIdentity = decode_json(data)?;
         let key_pair = KeyPair::from_pem(&stored.key_pem)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let certs = rustls_pemfile_certs(&stored.cert_pem)?;
@@ -175,16 +199,14 @@ impl HostIdentity {
         })
     }
 
-    fn store(&self, path: &Path) -> io::Result<()> {
+    fn encode(&self) -> io::Result<Vec<u8>> {
         let key_pem = pem_block("PRIVATE KEY", &self.key_der);
         let stored = StoredIdentity {
             unique_id: self.unique_id.clone(),
             cert_pem: self.cert_pem.clone(),
             key_pem,
         };
-        let data = serde_json::to_vec_pretty(&stored)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        write_file(path, &data, 0o600)
+        encode_json(&stored)
     }
 }
 
@@ -288,19 +310,21 @@ fn base64_encode(data: &[u8]) -> String {
 }
 
 fn load_clients() -> io::Result<PairedClients> {
-    let path = data_root().join(CLIENTS_FILE);
-    match fs::read(&path) {
-        Ok(data) => serde_json::from_slice(&data)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PairedClients::default()),
-        Err(error) => Err(error),
+    match read_optional(&data_root().join(CLIENTS_FILE))? {
+        Some(data) => decode_json(&data),
+        None => Ok(PairedClients::default()),
     }
 }
 
-fn save_clients(clients: &PairedClients) -> io::Result<()> {
-    let data = serde_json::to_vec_pretty(clients)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    write_file(&data_root().join(CLIENTS_FILE), &data, 0o600)
+fn update_clients(update: impl FnOnce(&mut PairedClients) -> bool) -> io::Result<()> {
+    let root = data_root();
+    let directory = lock_directory(&root)?;
+    let mut clients = load_clients()?;
+    if !update(&mut clients) {
+        return Ok(());
+    }
+    let data = encode_json(&clients)?;
+    crate::userdata::write(|| replace_file(&root.join(CLIENTS_FILE), &data, 0o600, Some(&directory)))
 }
 
 fn data_root() -> PathBuf {
@@ -309,20 +333,59 @@ fn data_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/data/onekvm/app-data/sunshine"))
 }
 
-fn write_file(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-    let mut options = fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true).mode(mode);
-    let mut file = options.open(path)?;
-    use std::io::Write;
-    file.write_all(data)?;
-    file.sync_all()?;
-    let mut permissions = file.metadata()?.permissions();
-    permissions.set_mode(mode);
-    file.set_permissions(permissions)?;
-    Ok(())
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(data: &[u8]) -> io::Result<T> {
+    serde_json::from_slice(data).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn encode_json(value: &impl Serialize) -> io::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(value).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn lock_directory(path: &Path) -> io::Result<fs::File> {
+    let directory = fs::File::open(path)?;
+    loop {
+        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(directory);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn replace_file(path: &Path, data: &[u8], mode: u32, durable: Option<&fs::File>) -> io::Result<()> {
+    let suffix = rand::thread_rng().next_u64();
+    let temporary_path = path.with_extension(format!("tmp-{suffix:016x}"));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&temporary_path)?;
+    let result = (|| {
+        file.write_all(data)?;
+        if durable.is_some() {
+            file.sync_all()?;
+        }
+        drop(file);
+        fs::rename(&temporary_path, path)?;
+        if let Some(directory) = durable {
+            directory.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary_path);
+    }
+    result
 }
 
 #[cfg(test)]

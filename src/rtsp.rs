@@ -8,8 +8,7 @@ use crate::nvhttp::{NvHttp, SessionRequest};
 use crate::onekvm::{ClientMetadata, HidClient, MediaSubscriber};
 use crate::stream::VideoSink;
 
-pub async fn serve(state: Arc<NvHttp>) -> io::Result<()> {
-    let listener = TcpListener::bind((state.config.listen_address.as_str(), state.config.rtsp_port)).await?;
+pub async fn serve(state: Arc<NvHttp>, listener: TcpListener) -> io::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;
         let state = Arc::clone(&state);
