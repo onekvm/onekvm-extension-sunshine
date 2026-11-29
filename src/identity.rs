@@ -10,8 +10,13 @@ use rand::RngCore;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use rsa::pkcs8::{EncodePrivateKey, LineEnding};
 use rsa::RsaPrivateKey;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::ServerConfig;
+use rustls::{
+    client::danger::HandshakeSignatureValid,
+    crypto::{self, WebPkiSupportedAlgorithms},
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime},
+    server::danger::{ClientCertVerified, ClientCertVerifier},
+    CertificateError, DigitallySignedStruct, Error, ServerConfig, SignatureScheme,
+};
 use serde::{Deserialize, Serialize};
 
 const IDENTITY_FILE: &str = "identity.json";
@@ -71,24 +76,22 @@ impl HostIdentity {
     pub fn tls_config(&self) -> io::Result<Arc<ServerConfig>> {
         let cert = CertificateDer::from(self.cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()));
-        let config = ServerConfig::builder()
-            .with_no_client_auth()
+        let provider = Arc::new(crypto::ring::default_provider());
+        let verifier = PairedClientVerifier(provider.signature_verification_algorithms);
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_client_cert_verifier(Arc::new(verifier))
             .with_single_cert(vec![cert], key)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        // Each HTTPS request must prove possession of a currently paired key.
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
         Ok(Arc::new(config))
     }
 
     pub fn paired_count(&self) -> io::Result<usize> {
         Ok(load_clients()?.certs.len())
-    }
-
-    pub fn is_paired(&self, uniqueid: &str, client_cert_pem: Option<&str>) -> io::Result<bool> {
-        let _ = uniqueid;
-        let clients = load_clients()?;
-        if let Some(cert) = client_cert_pem {
-            return Ok(clients.certs.iter().any(|stored| stored == cert));
-        }
-        Ok(!clients.certs.is_empty())
     }
 
     pub fn pair_client(&self, cert_pem: String) -> io::Result<()> {
@@ -207,6 +210,47 @@ impl HostIdentity {
             key_pem,
         };
         encode_json(&stored)
+    }
+}
+
+#[derive(Debug)]
+struct PairedClientVerifier(WebPkiSupportedAlgorithms);
+
+impl ClientCertVerifier for PairedClientVerifier {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        let clients = load_clients().map_err(|_| Error::General("cannot read paired clients".into()))?;
+        if clients.certs.iter().any(|pem| {
+            rustls_pemfile_certs(pem).is_ok_and(|der| der == cert.as_ref())
+        }) {
+            Ok(ClientCertVerified::assertion())
+        } else {
+            Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self, message: &[u8], cert: &CertificateDer<'_>, signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        crypto::verify_tls12_signature(message, cert, signed, &self.0)
+    }
+
+    fn verify_tls13_signature(
+        &self, message: &[u8], cert: &CertificateDer<'_>, signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        crypto::verify_tls13_signature(message, cert, signed, &self.0)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_schemes()
     }
 }
 

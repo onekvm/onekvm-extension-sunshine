@@ -2,7 +2,7 @@
 name = "onekvm-extension-sunshine"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.77"
 description = "Sunshine GameStream host for Moonlight clients on OneKVM"
 license = "GPL-3.0-only"
 publish = false
@@ -27,3 +27,5 @@ serde_json = "1.0"
 sha2 = "0.10"
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+ring = "0.17"
+rusty_enet = "0.4.1"

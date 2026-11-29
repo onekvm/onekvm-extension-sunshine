@@ -40,7 +40,8 @@ then add the OneKVM address in Moonlight (HTTP port `47989`).
 Open the **Sunshine** extension page, start the service, and add the device IP
 in a Moonlight client. Moonlight shows a four-digit PIN; enter that PIN in the
 extension page (**Moonlight PIN**) and save. After pairing, launch the
-**OneKVM** app in Moonlight.
+**OneKVM** app in Moonlight. The client must be able to reach the configured
+HTTP, HTTPS and RTSP TCP ports and the GameStream UDP ports 47998–48000.
 
 ## Development
 

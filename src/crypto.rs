@@ -47,45 +47,6 @@ fn aes_ecb(key: &[u8; 16], data: &[u8], encrypt: bool) -> io::Result<Vec<u8>> {
     Ok(output)
 }
 
-pub fn aes_cbc_encrypt(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
-    let padded = pkcs7_pad(plaintext);
-    let cipher = Aes128::new(key.into());
-    let mut prev = *iv;
-    let mut output = vec![0_u8; padded.len()];
-    for (index, chunk) in padded.chunks_exact(16).enumerate() {
-        let mut mixed = [0_u8; 16];
-        for byte in 0..16 {
-            mixed[byte] = chunk[byte] ^ prev[byte];
-        }
-        let mut block = GenericArray::clone_from_slice(&mixed);
-        cipher.encrypt_block(&mut block);
-        output[index * 16..(index + 1) * 16].copy_from_slice(&block);
-        prev.copy_from_slice(&block);
-    }
-    output
-}
-
-pub fn aes_cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> io::Result<Vec<u8>> {
-    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "AES-CBC payload must be a multiple of 16 bytes",
-        ));
-    }
-    let cipher = Aes128::new(key.into());
-    let mut prev = *iv;
-    let mut output = vec![0_u8; ciphertext.len()];
-    for (index, chunk) in ciphertext.chunks_exact(16).enumerate() {
-        let mut block = GenericArray::clone_from_slice(chunk);
-        cipher.decrypt_block(&mut block);
-        for byte in 0..16 {
-            output[index * 16 + byte] = block[byte] ^ prev[byte];
-        }
-        prev.copy_from_slice(chunk);
-    }
-    pkcs7_unpad(&output)
-}
-
 pub fn sha256(parts: &[&[u8]]) -> Vec<u8> {
     let mut hash = Sha256::new();
     for part in parts {
@@ -153,38 +114,6 @@ pub fn is_pairing_pin(value: &str) -> bool {
     value.len() == 4 && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-pub fn session_iv(rikeyid: u32) -> [u8; 16] {
-    let mut iv = [0_u8; 16];
-    iv[..4].copy_from_slice(&rikeyid.to_be_bytes());
-    iv
-}
-
-pub fn bump_iv(iv: &mut [u8; 16]) {
-    let next = u32::from_be_bytes(iv[..4].try_into().unwrap()).wrapping_add(1);
-    iv[..4].copy_from_slice(&next.to_be_bytes());
-}
-
-fn pkcs7_pad(data: &[u8]) -> Vec<u8> {
-    let pad = 16 - (data.len() % 16);
-    let mut output = data.to_vec();
-    output.extend(std::iter::repeat(pad as u8).take(pad));
-    output
-}
-
-fn pkcs7_unpad(data: &[u8]) -> io::Result<Vec<u8>> {
-    let Some(&pad) = data.last() else {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty PKCS7 payload"));
-    };
-    let pad = pad as usize;
-    if pad == 0 || pad > 16 || pad > data.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid PKCS7 padding"));
-    }
-    if data[data.len() - pad..].iter().any(|byte| *byte as usize != pad) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid PKCS7 padding"));
-    }
-    Ok(data[..data.len() - pad].to_vec())
-}
-
 fn der_len(data: &[u8]) -> io::Result<(usize, usize)> {
     let Some(&first) = data.first() else {
         return Err(der_error("truncated DER length"));
@@ -239,7 +168,7 @@ fn der_error(message: &str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{aes_cbc_decrypt, aes_cbc_encrypt, aes_ecb_decrypt, aes_ecb_encrypt, pairing_key};
+    use super::{aes_ecb_decrypt, aes_ecb_encrypt, pairing_key};
 
     #[test]
     fn pairing_roundtrip() {
@@ -247,14 +176,5 @@ mod tests {
         let encrypted = aes_ecb_encrypt(&key, b"challenge-data!!").unwrap();
         let decrypted = aes_ecb_decrypt(&key, &encrypted).unwrap();
         assert_eq!(decrypted, b"challenge-data!!");
-    }
-
-    #[test]
-    fn cbc_roundtrip() {
-        let key = [7_u8; 16];
-        let iv = [3_u8; 16];
-        let encrypted = aes_cbc_encrypt(&key, &iv, b"moonlight-input");
-        let decrypted = aes_cbc_decrypt(&key, &iv, &encrypted).unwrap();
-        assert_eq!(decrypted, b"moonlight-input");
     }
 }

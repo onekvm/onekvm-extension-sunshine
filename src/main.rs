@@ -1,4 +1,5 @@
 mod config;
+mod control;
 mod crypto;
 mod health;
 mod identity;
@@ -25,7 +26,7 @@ const DEFAULT_CONFIG_PATH: &str = "/run/onekvm/extensions/sunshine/config.json";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    match run().await {
+    match tokio::task::LocalSet::new().run_until(run()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("onekvm-protocol-sunshine: {error}");

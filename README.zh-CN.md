@@ -37,7 +37,8 @@ Sunshine 服务默认关闭。在扩展设置中启用后，在 Moonlight 里添
 
 打开 **Sunshine** 扩展页并启动服务，然后在 Moonlight 客户端中加入设备 IP。
 Moonlight 会显示四位 PIN；把这个 PIN 填进扩展页的 **Moonlight PIN** 并保存。
-配对完成后启动 Moonlight 中的 **OneKVM** 应用。
+配对完成后启动 Moonlight 中的 **OneKVM** 应用。客户端需能访问已配置的
+HTTP、HTTPS、RTSP TCP 端口及 GameStream UDP 端口 47998–48000。
 
 ## 开发
 

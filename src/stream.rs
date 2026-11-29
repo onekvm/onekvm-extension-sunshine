@@ -1,150 +1,93 @@
-use std::net::SocketAddr;
+use std::{io, net::SocketAddr};
 
 use tokio::net::UdpSocket;
 
 use crate::onekvm::MediaFrame;
 
-const FLAG_CONTAINS_PIC_DATA: u8 = 0x01;
-const FLAG_EOF: u8 = 0x02;
-const FLAG_SOF: u8 = 0x04;
-const SHORT_HEADER_CODED: u8 = 0x01;
-const MAX_PAYLOAD: usize = 970;
+const RTP_HEADER: usize = 16;
+const VIDEO_HEADER: usize = 16;
+const FRAME_HEADER: usize = 8;
+const MAX_SHARDS: usize = 255;
 
-pub struct VideoSink {
-    socket: UdpSocket,
+pub struct VideoSink<'a> {
+    socket: &'a UdpSocket,
     client: SocketAddr,
-    sequence: u16,
-    timestamp: u32,
+    sequence: u32,
+    first_pts: Option<i64>,
     frame_index: u32,
+    payload_size: usize,
+    packet: Vec<u8>,
 }
 
-impl VideoSink {
-    pub async fn connect(bind: &str, client: SocketAddr) -> std::io::Result<Self> {
-        let socket = UdpSocket::bind((bind, 0)).await?;
-        Ok(Self {
+impl<'a> VideoSink<'a> {
+    pub fn new(socket: &'a UdpSocket, client: SocketAddr, packet_size: usize) -> Self {
+        Self {
             socket,
             client,
             sequence: 0,
-            timestamp: 0,
-            frame_index: 0,
-        })
+            first_pts: None,
+            frame_index: 1,
+            payload_size: packet_size - VIDEO_HEADER,
+            packet: Vec::with_capacity(packet_size + RTP_HEADER),
+        }
     }
 
-    pub async fn send_frame(&mut self, frame: &MediaFrame) -> std::io::Result<()> {
-        let nals = split_nals(&frame.payload);
-        let chunks = packetize(&nals);
-        if chunks.is_empty() {
+    pub async fn send_frame(&mut self, frame: &MediaFrame) -> io::Result<()> {
+        if frame.payload.is_empty() {
             return Ok(());
         }
-        let frame_type = if frame.keyframe { 1 } else { 2 };
-        for (index, chunk) in chunks.iter().enumerate() {
-            let first = index == 0;
-            let last = index + 1 == chunks.len();
-            let mut packet = Vec::with_capacity(32 + chunk.len());
-            packet.extend_from_slice(&rtp_header(self.sequence, self.timestamp, last));
-            packet.extend_from_slice(&nv_video_header(self.frame_index, first, last, index as u32));
-            if first {
-                packet.extend_from_slice(&[SHORT_HEADER_CODED, frame_type, 0, 0, 0, 0, 0, 0]);
+        let first_pts = *self.first_pts.get_or_insert(frame.pts_usec);
+        let timestamp = (frame
+            .pts_usec
+            .saturating_sub(first_pts)
+            .max(0)
+            .saturating_mul(90)
+            / 1000) as u32;
+        let size = frame.payload.len() + FRAME_HEADER;
+        let shards = size.div_ceil(self.payload_size);
+        let blocks = shards.div_ceil(MAX_SHARDS);
+        if blocks > 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GameStream video frame is too large",
+            ));
+        }
+        let last_payload = ((size - 1) % self.payload_size + 1) as u16;
+        let frame_type = if frame.keyframe { 2 } else { 1 };
+        for block in 0..blocks {
+            let block_start = block * MAX_SHARDS;
+            let count = (shards - block_start).min(MAX_SHARDS);
+            for index in 0..count {
+                self.packet.clear();
+                self.packet.resize(RTP_HEADER + VIDEO_HEADER, 0);
+                self.packet[0] = 0x90;
+                self.packet[1] = 96;
+                self.packet[2..4].copy_from_slice(&(self.sequence as u16).to_be_bytes());
+                self.packet[4..8].copy_from_slice(&timestamp.to_be_bytes());
+                self.packet[8..12].copy_from_slice(&0x4f4e4b56_u32.to_be_bytes());
+                self.packet[16..20].copy_from_slice(&(self.sequence << 8).to_le_bytes());
+                self.packet[20..24].copy_from_slice(&self.frame_index.to_le_bytes());
+                self.packet[24] =
+                    1 | (u8::from(index == 0) << 2) | (u8::from(index + 1 == count) << 1);
+                self.packet[26] = 0x10;
+                self.packet[27] = ((block as u8) << 4) | (((blocks - 1) as u8) << 6);
+                let fec_info = ((count as u32) << 22) | ((index as u32) << 12);
+                self.packet[28..32].copy_from_slice(&fec_info.to_le_bytes());
+
+                let offset = (block_start + index) * self.payload_size;
+                if offset == 0 {
+                    self.packet.extend_from_slice(&[1, 0, 0, frame_type]);
+                    self.packet.extend_from_slice(&last_payload.to_le_bytes());
+                    self.packet.extend_from_slice(&[0, 0]);
+                }
+                let start = offset.saturating_sub(FRAME_HEADER);
+                let end = (offset + self.payload_size - FRAME_HEADER).min(frame.payload.len());
+                self.packet.extend_from_slice(&frame.payload[start..end]);
+                self.socket.send_to(&self.packet, self.client).await?;
+                self.sequence = self.sequence.wrapping_add(1);
             }
-            packet.extend_from_slice(chunk);
-            self.socket.send_to(&packet, self.client).await?;
-            self.sequence = self.sequence.wrapping_add(1);
         }
         self.frame_index = self.frame_index.wrapping_add(1);
-        let fps = if frame.duration_usec == 0 {
-            60
-        } else {
-            (1_000_000 / frame.duration_usec).max(1)
-        };
-        self.timestamp = self.timestamp.wrapping_add(90_000 / fps);
         Ok(())
-    }
-}
-
-fn rtp_header(sequence: u16, timestamp: u32, marker: bool) -> [u8; 12] {
-    let mut header = [0_u8; 12];
-    header[0] = 0x80;
-    header[1] = if marker { 0x80 | 96 } else { 96 };
-    header[2..4].copy_from_slice(&sequence.to_be_bytes());
-    header[4..8].copy_from_slice(&timestamp.to_be_bytes());
-    header[8..12].copy_from_slice(&0x4f4e4b56_u32.to_be_bytes());
-    header
-}
-
-fn nv_video_header(frame_index: u32, first: bool, last: bool, packet_index: u32) -> [u8; 16] {
-    let mut flags = FLAG_CONTAINS_PIC_DATA;
-    if first {
-        flags |= FLAG_SOF;
-    }
-    if last {
-        flags |= FLAG_EOF;
-    }
-    let mut header = [0_u8; 16];
-    header[0..4].copy_from_slice(&packet_index.to_le_bytes());
-    header[4..8].copy_from_slice(&frame_index.to_le_bytes());
-    header[8] = flags;
-    header
-}
-
-pub fn split_nals(payload: &[u8]) -> Vec<&[u8]> {
-    let mut nals = Vec::new();
-    let mut index = 0;
-    while index + 3 < payload.len() {
-        let start = if payload[index..].starts_with(&[0, 0, 0, 1]) {
-            index + 4
-        } else if payload[index..].starts_with(&[0, 0, 1]) {
-            index + 3
-        } else {
-            index += 1;
-            continue;
-        };
-        let mut end = payload.len();
-        let mut search = start;
-        while search + 3 < payload.len() {
-            if payload[search..].starts_with(&[0, 0, 0, 1]) || payload[search..].starts_with(&[0, 0, 1])
-            {
-                end = search;
-                break;
-            }
-            search += 1;
-        }
-        if start < end {
-            nals.push(&payload[start..end]);
-        }
-        index = end;
-    }
-    if nals.is_empty() && !payload.is_empty() {
-        nals.push(payload);
-    }
-    nals
-}
-
-fn packetize<'a>(nals: &'a [&'a [u8]]) -> Vec<&'a [u8]> {
-    let mut packets = Vec::new();
-    for nal in nals {
-        if nal.is_empty() {
-            continue;
-        }
-        let mut offset = 0;
-        while offset < nal.len() {
-            let end = (offset + MAX_PAYLOAD).min(nal.len());
-            packets.push(&nal[offset..end]);
-            offset = end;
-        }
-    }
-    packets
-}
-
-#[cfg(test)]
-mod tests {
-    use super::split_nals;
-
-    #[test]
-    fn splits_annex_b() {
-        let payload = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3];
-        let nals = split_nals(&payload);
-        assert_eq!(nals.len(), 2);
-        assert_eq!(nals[0], &[0x67, 1, 2]);
-        assert_eq!(nals[1], &[0x68, 3]);
     }
 }

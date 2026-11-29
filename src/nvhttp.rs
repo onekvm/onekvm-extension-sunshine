@@ -11,7 +11,7 @@ use rand::RngCore;
 use rustls::ServerConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::Config;
@@ -20,7 +20,7 @@ use crate::identity::HostIdentity;
 use crate::onekvm::{Codec, Identity, VideoInfo};
 
 pub const APP_ID: u32 = 1;
-const APP_VERSION: &str = "7.1.431.0";
+const APP_VERSION: &str = "7.1.431.-1";
 const GFE_VERSION: &str = "3.23.0.74";
 pub const WAITING_FOR_CLIENT: &str = "Waiting for a Moonlight client";
 
@@ -45,11 +45,17 @@ pub struct PendingPair {
 
 pub struct SessionRequest {
     pub client: SocketAddr,
-    pub width: u16,
-    pub height: u16,
-    pub fps: u32,
     pub rikey: [u8; 16],
-    pub rikeyid: u32,
+    pub id: u32,
+    pub ping: String,
+    pub expires: Instant,
+    pub packet_size: Option<usize>,
+}
+
+pub struct ActiveSession {
+    pub client: SocketAddr,
+    pub id: u32,
+    pub cancel: watch::Sender<bool>,
 }
 
 pub struct NvHttp {
@@ -63,8 +69,7 @@ pub struct NvHttp {
     injected_pin: Mutex<Option<String>>,
     pin_notify: Notify,
     pub launch: Mutex<Option<SessionRequest>>,
-    pub launch_notify: Notify,
-    pub busy: Mutex<bool>,
+    pub active: Mutex<Option<ActiveSession>>,
 }
 
 impl NvHttp {
@@ -86,8 +91,7 @@ impl NvHttp {
             injected_pin: Mutex::new(None),
             pin_notify: Notify::new(),
             launch: Mutex::new(None),
-            launch_notify: Notify::new(),
-            busy: Mutex::new(false),
+            active: Mutex::new(None),
         })
     }
 
@@ -132,14 +136,7 @@ impl NvHttp {
         }
     }
 
-    pub async fn take_launch(&self) -> SessionRequest {
-        loop {
-            if let Some(request) = self.launch.lock().await.take() {
-                return request;
-            }
-            self.launch_notify.notified().await;
-        }
-    }
+
 }
 
 pub async fn serve(
@@ -274,10 +271,10 @@ async fn handle(
 ) -> io::Result<String> {
     let path = path.trim_end_matches('/');
     match path {
-        "/serverinfo" => serverinfo(state).await,
-        "/pair" => pair(state, query).await,
+        "/serverinfo" => serverinfo(state, tls).await,
+        "/pair" => pair(state, query, tls).await,
         "/unpair" => {
-            if !tls || !state.identity.is_paired("", None)? {
+            if !tls {
                 return Ok(xml("401", "<error>client is not paired</error>"));
             }
             let mut confirmation = state.pair_confirmation.lock().await;
@@ -287,11 +284,15 @@ async fn handle(
                 return Ok(xml("500", "<unpair>0</unpair><error>could not save paired clients</error>"));
             }
             *confirmation = None;
+            state.launch.lock().await.take();
+            if let Some(active) = state.active.lock().await.as_ref() {
+                active.cancel.send_replace(true);
+            }
             state.set_pin(WAITING_FOR_CLIENT);
             Ok(xml("200", "<unpair>1</unpair>"))
         }
         "/applist" => {
-            if !tls || !state.identity.is_paired("", None)? {
+            if !tls {
                 return Ok(xml("401", "<error>client is not paired</error>"));
             }
             Ok(applist())
@@ -304,17 +305,26 @@ async fn handle(
             launch(state, query, peer, local, host).await
         }
         "/cancel" => {
-            *state.busy.lock().await = false;
+            if !tls {
+                return Ok(xml("401", "<error>client is not paired</error>"));
+            }
+            let mut launch = state.launch.lock().await;
+            if launch.as_ref().is_some_and(|request| request.client.ip() == peer.ip()) {
+                launch.take();
+            }
+            let active = state.active.lock().await;
+            if let Some(active) = active.as_ref().filter(|active| active.client.ip() == peer.ip()) {
+                active.cancel.send_replace(true);
+            }
             Ok(xml("200", "<cancel>1</cancel>"))
         }
         _ => Ok(xml("404", "<error>not found</error>")),
     }
 }
 
-async fn serverinfo(state: &NvHttp) -> io::Result<String> {
+async fn serverinfo(state: &NvHttp, paired: bool) -> io::Result<String> {
     let video = state.video.lock().await.clone();
-    let paired = state.identity.paired_count()? > 0;
-    let busy = *state.busy.lock().await;
+    let busy = state.active.lock().await.is_some();
     let codec_mode = match video.codec {
         Codec::H265 => 0x00000301,
         _ => 0x00000003,
@@ -374,26 +384,27 @@ async fn launch(
     local: SocketAddr,
     host: Option<&str>,
 ) -> io::Result<String> {
-    if !state.identity.is_paired("", None)? {
-        return Ok(xml("401", "<error>client is not paired</error>"));
+    let Some(rikey) = query.get("rikey").and_then(|value| parse_rikey(value)) else {
+        return Ok(xml("400", "<gamesession>0</gamesession><error>invalid stream key</error>"));
+    };
+    let mut launch = state.launch.lock().await;
+    if state.active.lock().await.is_some()
+        || launch.as_ref().is_some_and(|request| request.expires > Instant::now()
+            && request.client.ip() != peer.ip())
+    {
+        return Ok(xml("503", "<gamesession>0</gamesession><error>stream is busy</error>"));
     }
-    let rikey = parse_rikey(query.get("rikey").map(String::as_str).unwrap_or_default())?;
-    let rikeyid = query
-        .get("rikeyid")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    let (width, height, fps) = parse_mode(query.get("mode").map(String::as_str).unwrap_or("1920x1080x60"));
-    *state.launch.lock().await = Some(SessionRequest {
+    let mut rng = rand::thread_rng();
+    let id = rng.next_u32();
+    let ping = format!("{:016x}", rng.next_u64());
+    *launch = Some(SessionRequest {
         client: peer,
-        width,
-        height,
-        fps,
         rikey,
-        rikeyid,
+        id,
+        ping,
+        expires: Instant::now() + Duration::from_secs(30),
+        packet_size: None,
     });
-    *state.busy.lock().await = true;
-    state.launch_notify.notify_waiters();
-    tokio::time::sleep(Duration::from_millis(20)).await;
     Ok(xml(
         "200",
         &format!(
@@ -429,7 +440,7 @@ fn host_name(host: Option<&str>) -> &str {
     }
 }
 
-async fn pair(state: &NvHttp, query: &HashMap<String, String>) -> io::Result<String> {
+async fn pair(state: &NvHttp, query: &HashMap<String, String>, tls: bool) -> io::Result<String> {
     // Moonlight identifies the three challenge exchanges by their parameter.
     let phrase = query
         .get("phrase")
@@ -445,7 +456,7 @@ async fn pair(state: &NvHttp, query: &HashMap<String, String>) -> io::Result<Str
         "clientchallenge" => pair_clientchallenge(state, query).await,
         "serverchallengeresp" => pair_serverchallengeresp(state, query).await,
         "clientpairingsecret" => pair_clientpairingsecret(state, query).await,
-        "pairchallenge" => {
+        "pairchallenge" if tls => {
             let client = query.get("uniqueid").map(String::as_str).unwrap_or_default();
             let confirmation = state.pair_confirmation.lock().await;
             let info = if confirmation.as_deref() == Some(client) {
@@ -666,23 +677,10 @@ fn url_decode(value: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn parse_rikey(value: &str) -> io::Result<[u8; 16]> {
-    let bytes = hex::decode(value).unwrap_or_default();
-    let mut key = [0_u8; 16];
-    if bytes.len() >= 16 {
-        key.copy_from_slice(&bytes[..16]);
-    } else {
-        rand::thread_rng().fill_bytes(&mut key);
-    }
-    Ok(key)
-}
-
-fn parse_mode(value: &str) -> (u16, u16, u32) {
-    let mut parts = value.split('x');
-    let width = parts.next().and_then(|item| item.parse().ok()).unwrap_or(1920);
-    let height = parts.next().and_then(|item| item.parse().ok()).unwrap_or(1080);
-    let fps = parts.next().and_then(|item| item.parse().ok()).unwrap_or(60);
-    (width, height, fps)
+fn parse_rikey(value: &str) -> Option<[u8; 16]> {
+    let mut key = [0; 16];
+    hex::decode_to_slice(value, &mut key).ok()?;
+    Some(key)
 }
 
 fn xml(status: &str, body: &str) -> String {
@@ -691,13 +689,8 @@ fn xml(status: &str, body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_name, parse_mode, rtsp_session_url};
+    use super::{host_name, rtsp_session_url};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-    #[test]
-    fn parses_stream_mode() {
-        assert_eq!(parse_mode("1280x720x60"), (1280, 720, 60));
-    }
 
     #[test]
     fn session_url_uses_local_address() {
@@ -755,7 +748,7 @@ mod tests {
         );
         let mut query = HashMap::new();
         query.insert("phrase".into(), "clientpairingsecret".into());
-        let body = pair(&state, &query).await.unwrap();
+        let body = pair(&state, &query, false).await.unwrap();
         assert!(body.contains("status_code=\"400\""), "{body}");
         assert_eq!(state.identity.paired_count().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);

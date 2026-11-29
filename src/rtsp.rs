@@ -1,108 +1,199 @@
-use std::{collections::HashMap, io, net::SocketAddr, sync::Arc};
+use std::{
+    io,
+    net::{SocketAddr, UdpSocket as StdUdpSocket},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::watch;
+use tokio::time::timeout;
 
+use crate::control::{Control, ControlEvent};
 use crate::input::InputState;
-use crate::nvhttp::{NvHttp, SessionRequest};
+use crate::nvhttp::{ActiveSession, NvHttp, SessionRequest};
 use crate::onekvm::{ClientMetadata, HidClient, MediaSubscriber};
 use crate::stream::VideoSink;
+
+const VIDEO_PORT: u16 = 47998;
+const CONTROL_PORT: u16 = 47999;
+const AUDIO_PORT: u16 = 48000;
+const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const INVALID: &str = "400 Bad Request";
 
 pub async fn serve(state: Arc<NvHttp>, listener: TcpListener) -> io::Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;
         let state = Arc::clone(&state);
-        tokio::spawn(async move {
-            if let Err(error) = session(state, stream, peer).await {
+        tokio::task::spawn_local(async move {
+            if let Ok(Err(error)) = timeout(STREAM_TIMEOUT, request(state, stream, peer)).await {
                 eprintln!("sunshine rtsp: {error}");
             }
         });
     }
 }
 
-async fn session(
-    state: Arc<NvHttp>,
-    mut stream: tokio::net::TcpStream,
-    peer: SocketAddr,
-) -> io::Result<()> {
-    let mut video_port = 47998_u16;
-    let mut control_port = 47999_u16;
-    let mut launched = None;
-    loop {
-        let Some((method, url, headers, cseq, body)) = read_rtsp(&mut stream).await? else {
-            return Ok(());
-        };
-        match method.as_str() {
-            "OPTIONS" => write_rtsp(&mut stream, &cseq, "200 OK", "Public: OPTIONS, DESCRIBE, SETUP, ANNOUNCE, PLAY\r\n", "").await?,
-            "DESCRIBE" => {
-                let sdp = describe_sdp(&state);
-                write_rtsp(
-                    &mut stream,
-                    &cseq,
-                    "200 OK",
-                    "Content-Type: application/sdp\r\n",
-                    &sdp,
-                )
-                .await?;
+struct Request {
+    method: String,
+    target: String,
+    cseq: u32,
+    body: String,
+}
+
+async fn request(state: Arc<NvHttp>, mut stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
+    let Some(request) = read_request(&mut stream).await? else {
+        return Ok(());
+    };
+    let mut launch = state.launch.lock().await;
+    let Some(pending) = launch
+        .as_mut()
+        .filter(|pending| pending.client.ip() == peer.ip() && pending.expires > Instant::now())
+    else {
+        return respond(&mut stream, request.cseq, "454 Session Not Found", "", "").await;
+    };
+
+    let mut run = None;
+    let session = format!("Session: {:08x}\r\n", pending.id);
+    let (status, headers, body) = match request.method.as_str() {
+        "OPTIONS" => ("200 OK", "Public: OPTIONS, DESCRIBE, SETUP, ANNOUNCE, PLAY\r\n".to_owned(), String::new()),
+        "DESCRIBE" => ("200 OK", "Content-Type: application/sdp\r\n".to_owned(), describe(&state)),
+        "SETUP" => match request.target.strip_prefix("streamid=").and_then(|target| target.split('/').next()) {
+            Some("audio") => ("200 OK", format!("{session}Transport: unicast;server_port={AUDIO_PORT}\r\nX-SS-Ping-Payload: {}\r\n", pending.ping), String::new()),
+            Some("video") => ("200 OK", format!("{session}Transport: unicast;server_port={VIDEO_PORT}\r\nX-SS-Ping-Payload: {}\r\n", pending.ping), String::new()),
+            Some("control") => ("200 OK", format!("{session}Transport: unicast;server_port={CONTROL_PORT}\r\nX-SS-Connect-Data: {}\r\n", pending.id), String::new()),
+            _ => (INVALID, String::new(), String::new()),
+        },
+        "ANNOUNCE" => {
+            if let Some(size) = packet_size(&request.body, state.config.codec == "h265") {
+                pending.packet_size = Some(size);
+                ("200 OK", session, String::new())
+            } else {
+                (INVALID, String::new(), String::new())
             }
-            "SETUP" => {
-                if let Some(port) = transport_port(&headers) {
-                    if url.contains("audio") {
-                    } else if url.contains("control") {
-                        control_port = port;
-                    } else {
-                        video_port = port;
-                    }
-                }
-                write_rtsp(
-                    &mut stream,
-                    &cseq,
-                    "200 OK",
-                    &format!("Session: 00000000\r\nTransport: {headers}\r\n"),
-                    "",
-                )
-                .await?;
-            }
-            "ANNOUNCE" => {
-                let _ = body;
-                launched = Some(state.take_launch().await);
-                write_rtsp(&mut stream, &cseq, "200 OK", "Session: 00000000\r\n", "").await?;
-            }
-            "PLAY" => {
-                if !state.identity.is_paired("", None)? {
-                    write_rtsp(&mut stream, &cseq, "401 Unauthorized", "", "").await?;
-                    continue;
-                }
-                write_rtsp(&mut stream, &cseq, "200 OK", "Session: 00000000\r\n", "").await?;
-                let session = match launched.take() {
-                    Some(session) => session,
-                    None => state.take_launch().await,
-                };
-                let video_client = SocketAddr::new(peer.ip(), video_port);
-                let control_client = SocketAddr::new(peer.ip(), control_port);
-                tokio::spawn(run_stream(Arc::clone(&state), session, video_client, control_client));
-            }
-            _ => write_rtsp(&mut stream, &cseq, "501 Not Implemented", "", "").await?,
         }
+        "PLAY" if pending.packet_size.is_some() => {
+            let sockets = StreamSockets::bind(stream.local_addr()?).await?;
+            let (cancel, canceled) = watch::channel(false);
+            let mut active = state.active.lock().await;
+            if active.is_some() {
+                ("455 Method Not Valid in This State", String::new(), String::new())
+            } else {
+                let pending = launch.take().expect("pending launch checked");
+                *active = Some(ActiveSession { client: peer, id: pending.id, cancel });
+                run = Some((sockets, pending, canceled));
+                ("200 OK", session, String::new())
+            }
+        }
+        "PLAY" => ("455 Method Not Valid in This State", String::new(), String::new()),
+        _ => ("501 Not Implemented", String::new(), String::new()),
+    };
+    drop(launch);
+    let result = respond(&mut stream, request.cseq, status, &headers, &body).await;
+    if let Some((sockets, session, canceled)) = run {
+        tokio::task::spawn_local(async move {
+            let id = session.id;
+            if let Err(error) = run_stream(&state, sockets, session, canceled).await {
+                eprintln!("sunshine stream: {error}");
+            }
+            let mut active = state.active.lock().await;
+            if active.as_ref().is_some_and(|active| active.id == id) {
+                active.take();
+            }
+        });
+    }
+    result
+}
+
+struct StreamSockets {
+    video: UdpSocket,
+    control: StdUdpSocket,
+    _audio: UdpSocket,
+}
+
+impl StreamSockets {
+    async fn bind(mut local: SocketAddr) -> io::Result<Self> {
+        local.set_port(VIDEO_PORT);
+        let video = UdpSocket::bind(local).await?;
+        local.set_port(CONTROL_PORT);
+        let control = StdUdpSocket::bind(local)?;
+        local.set_port(AUDIO_PORT);
+        let audio = UdpSocket::bind(local).await?;
+        Ok(Self {
+            video,
+            control,
+            _audio: audio,
+        })
     }
 }
 
 async fn run_stream(
-    state: Arc<NvHttp>,
+    state: &NvHttp,
+    sockets: StreamSockets,
     session: SessionRequest,
-    video_client: SocketAddr,
-    control_client: SocketAddr,
-) {
-    if let Err(error) = stream_once(state, session, video_client, control_client).await {
-        eprintln!("sunshine stream: {error}");
-    }
+    mut canceled: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let mut control = Control::new(sockets.control, &session)?;
+    let handshake = async {
+        loop {
+            match control.next().await? {
+                ControlEvent::Ready => break,
+                ControlEvent::Closed => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "control closed before start",
+                    ))
+                }
+                _ => {}
+            }
+        }
+        let mut ping = [0_u8; 32];
+        loop {
+            let (size, peer) = sockets.video.recv_from(&mut ping).await?;
+            if peer.ip() == session.client.ip()
+                && size == 20
+                && &ping[..16] == session.ping.as_bytes()
+            {
+                return Ok(peer);
+            }
+        }
+    };
+    let video_client = tokio::select! {
+        peer = timeout(STREAM_TIMEOUT, handshake) => peer??,
+        _ = canceled.changed() => return Ok(()),
+    };
+
+    let request_keyframe = AtomicBool::new(false);
+    let hid = HidClient::new(state.config.admin_socket.clone(), state.onekvm.clone());
+    let mut input = InputState::new(hid);
+    let controls = async {
+        loop {
+            match control.next().await? {
+                ControlEvent::KeyFrame => request_keyframe.store(true, Ordering::Relaxed),
+                ControlEvent::Input(payload) => {
+                    let _ = input.handle(&payload).await;
+                }
+                ControlEvent::Closed => return Ok(()),
+                ControlEvent::Ready => {}
+            }
+        }
+    };
+    let result = tokio::select! {
+        _ = canceled.changed() => Ok(()),
+        result = controls => result,
+        result = send_video(state, &sockets.video, video_client, &session, &request_keyframe) => result,
+    };
+    input.release().await;
+    result
 }
 
-async fn stream_once(
-    state: Arc<NvHttp>,
-    session: SessionRequest,
-    video_client: SocketAddr,
-    control_client: SocketAddr,
+async fn send_video(
+    state: &NvHttp,
+    socket: &UdpSocket,
+    destination: SocketAddr,
+    session: &SessionRequest,
+    request_keyframe: &AtomicBool,
 ) -> io::Result<()> {
     let profile = state.config.video_profile();
     let client = ClientMetadata {
@@ -110,114 +201,137 @@ async fn stream_once(
         user: None,
         transport: "sunshine",
     };
-    let mut subscriber = MediaSubscriber::connect(
-        &state.config.media_socket,
-        &state.onekvm,
-        "encoded",
-        Some(&profile),
-        Some(&client),
+    let mut subscriber = timeout(
+        STREAM_TIMEOUT,
+        MediaSubscriber::connect(
+            &state.config.media_socket,
+            &state.onekvm,
+            "encoded",
+            Some(&profile),
+            Some(&client),
+        ),
     )
-    .await?;
-    let mut video = VideoSink::connect(&state.config.listen_address, video_client).await?;
-    let control = UdpSocket::bind((state.config.listen_address.as_str(), 0)).await?;
-    let hid = HidClient::new(state.config.admin_socket.clone(), state.onekvm.clone());
-    let mut input = InputState::new(hid).with_session_key(session.rikey, session.rikeyid);
-    let mut buffer = [0_u8; 2048];
+    .await??;
+    let packet_size = session.packet_size.expect("validated at PLAY");
+    let mut video = VideoSink::new(socket, destination, packet_size);
     loop {
-        tokio::select! {
-            frame = subscriber.read_frame() => {
-                let frame = frame?;
-                video.send_frame(&frame).await?;
-            }
-            result = control.recv_from(&mut buffer) => {
-                let (size, from) = result?;
-                if from.ip() != control_client.ip() {
-                    continue;
-                }
-                let _ = input.handle(&buffer[..size]).await;
-            }
+        if request_keyframe.swap(false, Ordering::Relaxed) {
+            subscriber.request_key_frame().await?;
         }
+        let frame = timeout(STREAM_TIMEOUT, subscriber.read_frame()).await??;
+        video.send_frame(&frame).await?;
     }
 }
 
-fn describe_sdp(state: &NvHttp) -> String {
+fn describe(state: &NvHttp) -> String {
+    // Moonlight identifies HEVC-capable GameStream hosts by the parameter-set
+    // marker here. OneKVM carries the actual parameter sets in each IDR AU.
+    let (codec, hevc_marker) = if state.config.codec == "h265" {
+        ("H265", "a=fmtp:96 sprop-parameter-sets=AAAAAU\r\n")
+    } else {
+        ("H264", "")
+    };
     format!(
-        "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=OneKVM\r\nt=0 0\r\nm=video 47998 RTP/AVP 96\r\na=x-nv-video[0].clientViewportWd:1920\r\na=x-nv-video[0].clientViewportHt:1080\r\na=x-nv-vqos[0].bitStreamFormat:{}\r\n",
-        if state.config.codec == "h265" { 1 } else { 0 }
+        "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=OneKVM\r\nt=0 0\r\n\
+         m=video {VIDEO_PORT} RTP/AVP 96\r\na=rtpmap:96 {codec}/90000\r\n{hevc_marker}\
+         a=x-ss-general.encryptionSupported:1\r\na=x-ss-general.encryptionRequested:1\r\n"
     )
 }
 
-fn transport_port(headers: &str) -> Option<u16> {
-    headers
-        .split(';')
-        .find_map(|part| part.trim().strip_prefix("client_port="))
-        .and_then(|value| value.split('-').next()?.parse().ok())
+fn packet_size(body: &str, hevc: bool) -> Option<usize> {
+    let required = |name: &str| {
+        body.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+    };
+    let size = required("a=x-nv-video[0].packetSize:")?;
+    let flags = required("a=x-ss-general.encryptionEnabled:")?;
+    let codec = required("a=x-nv-vqos[0].bitStreamFormat:")?;
+    ((256..=1456).contains(&size) && flags == 1 && codec == usize::from(hevc)).then_some(size)
 }
 
-async fn read_rtsp(
-    stream: &mut tokio::net::TcpStream,
-) -> io::Result<Option<(String, String, String, String, String)>> {
-    let mut header = Vec::new();
+async fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
+    use std::io::ErrorKind::InvalidData;
+    let mut reader = BufReader::new(stream).take(32 * 1024 + 1);
+    let mut line = String::new();
+    if reader.read_line(&mut line).await? == 0 {
+        return Ok(None);
+    }
+    let mut request = line.split_whitespace();
+    let method = request
+        .next()
+        .ok_or_else(|| io::Error::new(InvalidData, "RTSP method missing"))?
+        .to_owned();
+    let target = request
+        .next()
+        .ok_or_else(|| io::Error::new(InvalidData, "RTSP target missing"))?
+        .to_owned();
+    let mut cseq = None;
+    let mut length = 0;
     loop {
-        let mut byte = [0_u8; 1];
-        if stream.read(&mut byte).await? == 0 {
-            return Ok(None);
+        line.clear();
+        if reader.read_line(&mut line).await? == 0 {
+            return Err(io::Error::new(InvalidData, "incomplete RTSP headers"));
         }
-        header.push(byte[0]);
-        if header.windows(4).any(|window| window == b"\r\n\r\n") {
+        if line == "\r\n" {
             break;
         }
-        if header.len() > 32 << 10 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "RTSP header too large"));
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("cseq") {
+            cseq = value.trim().parse::<u32>().ok();
+        } else if key.eq_ignore_ascii_case("content-length") {
+            length = value
+                .trim()
+                .parse()
+                .map_err(|_| io::Error::new(InvalidData, "invalid RTSP body length"))?;
         }
     }
-    let text = String::from_utf8_lossy(&header);
-    let mut lines = text.lines();
-    let request = lines.next().unwrap_or_default();
-    let mut parts = request.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_owned();
-    let url = parts.next().unwrap_or_default().to_owned();
-    let mut headers = HashMap::new();
-    let mut transport = String::new();
-    for line in lines {
-        if let Some((key, value)) = line.split_once(':') {
-            let key = key.trim().to_ascii_lowercase();
-            let value = value.trim().to_owned();
-            if key == "transport" {
-                transport = value.clone();
-            }
-            headers.insert(key, value);
-        }
+    let cseq = cseq.ok_or_else(|| io::Error::new(InvalidData, "RTSP CSeq missing"))?;
+    if length > reader.limit() as usize {
+        return Err(io::Error::new(InvalidData, "RTSP request is too large"));
     }
-    let cseq = headers.get("cseq").cloned().unwrap_or_else(|| "1".to_owned());
-    let length = headers
-        .get("content-length")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0_usize);
     let mut body = vec![0; length];
-    if length > 0 {
-        stream.read_exact(&mut body).await?;
-    }
-    Ok(Some((
+    reader.read_exact(&mut body).await?;
+    let body = String::from_utf8(body)
+        .map_err(|_| io::Error::new(InvalidData, "invalid RTSP text body"))?;
+    Ok(Some(Request {
         method,
-        url,
-        transport,
+        target,
         cseq,
-        String::from_utf8_lossy(&body).into_owned(),
-    )))
+        body,
+    }))
 }
 
-async fn write_rtsp(
-    stream: &mut tokio::net::TcpStream,
-    cseq: &str,
+async fn respond(
+    stream: &mut TcpStream,
+    cseq: u32,
     status: &str,
-    extra: &str,
+    headers: &str,
     body: &str,
 ) -> io::Result<()> {
     let response = format!(
-        "RTSP/1.0 {status}\r\nCSeq: {cseq}\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+        "RTSP/1.0 {status}\r\nCSeq: {cseq}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(response.as_bytes()).await?;
-    stream.flush().await
+    stream.shutdown().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packet_size;
+
+    #[test]
+    fn announce_requires_matching_codec_encrypted_control_and_bounded_packets() {
+        let hevc = "a=x-nv-video[0].packetSize:1024\r\na=x-ss-general.encryptionEnabled:1\r\na=x-nv-vqos[0].bitStreamFormat:1";
+        assert_eq!(packet_size(hevc, true), Some(1024));
+        assert_eq!(packet_size(hevc, false), None);
+        assert_eq!(
+            packet_size(&hevc.replace("Enabled:1", "Enabled:0"), true),
+            None
+        );
+        assert_eq!(packet_size(&hevc.replace("1024", "65535"), true), None);
+    }
 }

@@ -268,7 +268,7 @@ impl MediaSubscriber {
         }
     }
 
-    async fn request_key_frame(&mut self) -> io::Result<()> {
+    pub async fn request_key_frame(&mut self) -> io::Result<()> {
         self.stream.write_all(b"{\"request\":\"keyframe\"}\n").await
     }
 }

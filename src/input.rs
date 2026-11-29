@@ -1,16 +1,13 @@
-use crate::crypto::{self, session_iv};
 use crate::onekvm::HidClient;
 
-const PACKET_MOUSE_MOVE: u32 = 0x00000008;
-const PACKET_MOUSE_MOVE_REL: u32 = 0x00000007;
-const PACKET_MOUSE_BUTTON: u32 = 0x00000005;
-const PACKET_MOUSE_SCROLL: u32 = 0x00000009;
-const PACKET_KEYBOARD: u32 = 0x0000000A;
-const PACKET_MULTI_CONTROLLER: u32 = 0x0000001E;
-const PACKET_ENCRYPTED_INPUT: u16 = 0x0206;
-
-const KEY_DOWN: u8 = 0x03;
-const MOUSE_DOWN: u8 = 0x06;
+const KEY_DOWN: u32 = 0x03;
+const KEY_UP: u32 = 0x04;
+const MOUSE_ABSOLUTE: u32 = 0x05;
+const MOUSE_RELATIVE: u32 = 0x07;
+const MOUSE_DOWN: u32 = 0x08;
+const MOUSE_UP: u32 = 0x09;
+const MOUSE_SCROLL: u32 = 0x0a;
+const MULTI_CONTROLLER: u32 = 0x0c;
 
 const CTRL_A: u16 = 0x1000;
 const CTRL_B: u16 = 0x2000;
@@ -35,8 +32,7 @@ pub struct InputState {
     buttons: u16,
     x: u16,
     y: u16,
-    rikey: Option<[u8; 16]>,
-    iv: [u8; 16],
+    gamepad_active: bool,
 }
 
 impl InputState {
@@ -48,107 +44,36 @@ impl InputState {
             buttons: 0,
             x: 0,
             y: 0,
-            rikey: None,
-            iv: [0; 16],
+            gamepad_active: false,
         }
     }
 
-    pub fn with_session_key(mut self, rikey: [u8; 16], rikeyid: u32) -> Self {
-        self.rikey = Some(rikey);
-        self.iv = session_iv(rikeyid);
-        self
-    }
-
-    fn decrypt_if_needed(&mut self, packet: &[u8]) -> std::io::Result<Vec<u8>> {
-        if packet.len() >= 8 {
-            let kind = u16::from_le_bytes(packet[0..2].try_into().unwrap());
-            let payload_len = u32::from_le_bytes(packet[4..8].try_into().unwrap()) as usize;
-            if kind == PACKET_ENCRYPTED_INPUT && packet.len() >= 8 + payload_len {
-                return self.decrypt_cbc(&packet[8..8 + payload_len]);
-            }
+    pub async fn release(&mut self) {
+        if self.modifiers != 0 || !self.keys.is_empty() {
+            let _ = self.hid.keyboard(0, &[]).await;
         }
-        if packet.len() >= 4 {
-            let kind = u32::from_le_bytes(packet[0..4].try_into().unwrap());
-            if matches!(
-                kind,
-                PACKET_MOUSE_MOVE
-                    | PACKET_MOUSE_MOVE_REL
-                    | PACKET_MOUSE_BUTTON
-                    | PACKET_MOUSE_SCROLL
-                    | PACKET_KEYBOARD
-                    | PACKET_MULTI_CONTROLLER
-            ) {
-                return Ok(packet.to_vec());
-            }
+        if self.buttons != 0 {
+            let _ = self.hid.absolute_mouse(0, self.x, self.y).await;
         }
-        if packet.len() >= 16 && packet.len() % 16 == 0 && self.rikey.is_some() {
-            if let Ok(plain) = self.decrypt_cbc(packet) {
-                return Ok(plain);
-            }
+        if self.gamepad_active {
+            let _ = self
+                .hid
+                .gamepad(0, controller_hat(0), 128, 128, 128, 128, 0, 0)
+                .await;
         }
-        Ok(packet.to_vec())
-    }
-
-    fn decrypt_cbc(&mut self, ciphertext: &[u8]) -> std::io::Result<Vec<u8>> {
-        let Some(key) = self.rikey else {
-            return Ok(ciphertext.to_vec());
-        };
-        let plain = crypto::aes_cbc_decrypt(&key, &self.iv, ciphertext)?;
-        crypto::bump_iv(&mut self.iv);
-        Ok(plain)
     }
 
     pub async fn handle(&mut self, packet: &[u8]) -> std::io::Result<()> {
-        let packet = self.decrypt_if_needed(packet)?;
-        if packet.len() < 4 {
+        let Some((kind, data)) = input_payload(packet) else {
             return Ok(());
-        }
-        let kind = u32::from_le_bytes(packet[0..4].try_into().unwrap());
-        match kind {
-            PACKET_MOUSE_MOVE if packet.len() >= 8 => {
-                self.x = scale_abs(i16::from_le_bytes(packet[4..6].try_into().unwrap()));
-                self.y = scale_abs(i16::from_le_bytes(packet[6..8].try_into().unwrap()));
-                self.hid.absolute_mouse(self.buttons, self.x, self.y).await
-            }
-            PACKET_MOUSE_MOVE_REL if packet.len() >= 8 => {
-                let x = clamp_i8(i16::from_le_bytes(packet[4..6].try_into().unwrap()));
-                let y = clamp_i8(i16::from_le_bytes(packet[6..8].try_into().unwrap()));
-                self.hid.mouse(self.buttons as u8, x, y, 0).await
-            }
-            PACKET_MOUSE_BUTTON if packet.len() >= 6 => {
-                let action = packet[4];
-                let button = packet[5];
-                let mask = match button {
-                    1 => 1_u16,
-                    2 => 4,
-                    3 => 2,
-                    4 => 8,
-                    5 => 16,
-                    _ => 0,
-                };
-                if action == MOUSE_DOWN {
-                    self.buttons |= mask;
-                } else {
-                    self.buttons &= !mask;
-                }
-                self.hid.absolute_mouse(self.buttons, self.x, self.y).await
-            }
-            PACKET_MOUSE_SCROLL if packet.len() >= 6 => {
-                let wheel = clamp_i8(i16::from_le_bytes(packet[4..6].try_into().unwrap()) / 120);
-                self.hid.mouse(0, 0, 0, wheel).await
-            }
-            PACKET_KEYBOARD if packet.len() >= 8 => {
-                let down = packet[4] == KEY_DOWN;
-                let vk = u16::from_le_bytes(packet[5..7].try_into().unwrap());
-                if let Some(hid) = vk_to_hid(vk) {
-                    match hid {
-                        HidKey::Modifier(bit) => {
-                            if down {
-                                self.modifiers |= bit;
-                            } else {
-                                self.modifiers &= !bit;
-                            }
-                        }
+        };
+        match (kind, data) {
+            (KEY_DOWN | KEY_UP, [_, lo, _hi, ..]) if data.len() == 6 => {
+                if let Some(key) = vk_to_hid(u16::from(*lo)) {
+                    let down = kind == KEY_DOWN;
+                    match key {
+                        HidKey::Modifier(bit) if down => self.modifiers |= bit,
+                        HidKey::Modifier(bit) => self.modifiers &= !bit,
                         HidKey::Usage(usage) => {
                             self.keys.retain(|value| *value != usage);
                             if down && self.keys.len() < 6 {
@@ -158,31 +83,79 @@ impl InputState {
                     }
                     self.hid.keyboard(self.modifiers, &self.keys).await?;
                 }
-                Ok(())
             }
-            PACKET_MULTI_CONTROLLER if packet.len() >= 20 => {
-                let flags = u16::from_le_bytes(packet[12..14].try_into().unwrap());
-                let lt = packet[14];
-                let rt = packet[15];
-                let lx = stick_to_byte(i16::from_le_bytes(packet[16..18].try_into().unwrap()));
-                let ly = stick_to_byte(i16::from_le_bytes(packet[18..20].try_into().unwrap()));
-                let rx = if packet.len() >= 22 {
-                    stick_to_byte(i16::from_le_bytes(packet[20..22].try_into().unwrap()))
-                } else {
-                    128
+            (MOUSE_ABSOLUTE, [x1, x2, y1, y2, _, _, w1, w2, h1, h2]) => {
+                let scale = |value, bound| {
+                    (i32::from(value).clamp(0, i32::from(bound)) * 32767 / i32::from(bound)) as u16
                 };
-                let ry = if packet.len() >= 24 {
-                    stick_to_byte(i16::from_le_bytes(packet[22..24].try_into().unwrap()))
-                } else {
-                    128
-                };
+                let (width, height) = (
+                    i16::from_be_bytes([*w1, *w2]),
+                    i16::from_be_bytes([*h1, *h2]),
+                );
+                if width <= 0 || height <= 0 {
+                    return Ok(());
+                }
+                self.x = scale(i16::from_be_bytes([*x1, *x2]), width);
+                self.y = scale(i16::from_be_bytes([*y1, *y2]), height);
                 self.hid
-                    .gamepad(controller_buttons(flags), controller_hat(flags), lx, ly, rx, ry, lt, rt)
-                    .await
+                    .absolute_mouse(self.buttons, self.x, self.y)
+                    .await?;
             }
-            _ => Ok(()),
+            (MOUSE_RELATIVE, [x1, x2, y1, y2]) => {
+                let x = clamp_i8(i16::from_be_bytes([*x1, *x2]));
+                let y = clamp_i8(i16::from_be_bytes([*y1, *y2]));
+                self.hid.mouse(self.buttons as u8, x, y, 0).await?;
+            }
+            (MOUSE_DOWN | MOUSE_UP, [button]) => {
+                let mask = match button {
+                    1 => 1,
+                    2 => 4,
+                    3 => 2,
+                    4 => 8,
+                    5 => 16,
+                    _ => return Ok(()),
+                };
+                if kind == MOUSE_DOWN {
+                    self.buttons |= mask;
+                } else {
+                    self.buttons &= !mask;
+                }
+                self.hid
+                    .absolute_mouse(self.buttons, self.x, self.y)
+                    .await?;
+            }
+            (MOUSE_SCROLL, [hi, lo, ..]) if data.len() == 6 => {
+                let wheel = clamp_i8(i16::from_be_bytes([*hi, *lo]) / 120);
+                self.hid.mouse(self.buttons as u8, 0, 0, wheel).await?;
+            }
+            (MULTI_CONTROLLER, data) if data.len() == 26 && data[2..4] == [0, 0] => {
+                let flags = u16::from_le_bytes([data[8], data[9]]);
+                let stick =
+                    |index| stick_to_byte(i16::from_le_bytes([data[index], data[index + 1]]));
+                self.gamepad_active = true;
+                self.hid
+                    .gamepad(
+                        controller_buttons(flags),
+                        controller_hat(flags),
+                        stick(12),
+                        stick(14),
+                        stick(16),
+                        stick(18),
+                        data[10],
+                        data[11],
+                    )
+                    .await?;
+            }
+            _ => {}
         }
+        Ok(())
     }
+}
+
+fn input_payload(packet: &[u8]) -> Option<(u32, &[u8])> {
+    let length = u32::from_be_bytes(packet.get(..4)?.try_into().ok()?) as usize;
+    let kind = u32::from_le_bytes(packet.get(4..8)?.try_into().ok()?);
+    (length == packet.len() - 4).then(|| (kind, &packet[8..]))
 }
 
 enum HidKey {
@@ -251,10 +224,6 @@ fn stick_to_byte(value: i16) -> u8 {
     scaled.clamp(0, 255) as u8
 }
 
-fn scale_abs(value: i16) -> u16 {
-    ((i32::from(value) + 32768) * 32767 / 65535).clamp(0, 32767) as u16
-}
-
 fn clamp_i8(value: i16) -> i8 {
     value.clamp(-127, 127) as i8
 }
@@ -287,6 +256,7 @@ fn vk_to_hid(vk: u16) -> Option<HidKey> {
         0x31..=0x39 => HidKey::Usage((vk - 0x31) as u8 + 0x1e),
         0x41..=0x5A => HidKey::Usage((vk - 0x41) as u8 + 0x04),
         0x70..=0x7B => HidKey::Usage((vk - 0x70) as u8 + 0x3a),
+        0x7C..=0x87 => HidKey::Usage((vk - 0x7C) as u8 + 0x68),
         0xBB => HidKey::Usage(0x2e),
         0xBC => HidKey::Usage(0x36),
         0xBD => HidKey::Usage(0x2d),
@@ -297,7 +267,9 @@ fn vk_to_hid(vk: u16) -> Option<HidKey> {
 
 #[cfg(test)]
 mod tests {
-    use super::{controller_buttons, controller_hat, InputState, CTRL_A, CTRL_RIGHT, CTRL_UP};
+    use super::{
+        controller_buttons, controller_hat, input_payload, CTRL_A, CTRL_RIGHT, CTRL_UP, KEY_DOWN,
+    };
 
     #[test]
     fn maps_controller_layout() {
@@ -306,27 +278,9 @@ mod tests {
     }
 
     #[test]
-    fn decrypts_cbc_input_payload() {
-        let key = [0x11_u8; 16];
-        let mut state = InputState {
-            hid: crate::onekvm::HidClient::new("/dev/null".into(), crate::onekvm::Identity {
-                extension_id: "sunshine".into(),
-                token: "0".repeat(64),
-            }),
-            modifiers: 0,
-            keys: Vec::new(),
-            buttons: 0,
-            x: 0,
-            y: 0,
-            rikey: Some(key),
-            iv: crate::crypto::session_iv(7),
-        };
-        let plain = [0x08, 0, 0, 0, 1, 0, 2, 0];
-        let encrypted = crate::crypto::aes_cbc_encrypt(&key, &state.iv, &plain);
-        let mut packet = vec![0x06, 0x02, 0, 0];
-        packet.extend_from_slice(&(encrypted.len() as u32).to_le_bytes());
-        packet.extend_from_slice(&encrypted);
-        let decrypted = state.decrypt_if_needed(&packet).unwrap();
-        assert_eq!(decrypted, plain);
+    fn validates_the_input_payload_length() {
+        let packet = [0, 0, 0, 10, 3, 0, 0, 0, 0, b'A', 0x80, 0, 0, 0];
+        assert_eq!(input_payload(&packet), Some((KEY_DOWN, &packet[8..])));
+        assert!(input_payload(&packet[..13]).is_none());
     }
 }
