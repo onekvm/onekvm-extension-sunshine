@@ -16,7 +16,7 @@ inherit cargo cargo-update-recipe-crates onekvm-extension
 ONEKVM_EXTENSION_ID = "sunshine"
 ONEKVM_EXTENSION_API_VERSION = "2"
 ONEKVM_EXTENSION_MANIFEST_TEMPLATE = "${S}/manifest.json.in"
-RDEPENDS:${PN} += "onekvm-core (>= 0.1.0-r1)"
+RDEPENDS:${PN} += "onekvm-core (>= 0.1.0-r1) onekvm-extension-dedicated-account"
 
 do_install() {
     oe_runmake -C ${S} install \
